@@ -12,9 +12,8 @@ services:
 
   ui:
     build: .
-    command: >
-      sh -c "streamlit run demo_page.py --server.port $${PORT} --server.address 0.0.0.0 --server.headless true"
     environment:
+      SERVICE: ui                     # start.sh runs Streamlit instead of the API
       PORT: "8501"
       API_BASE_URL: http://api:8000   # service name on the compose network
     ports:

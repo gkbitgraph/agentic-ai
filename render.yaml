@@ -13,16 +13,18 @@ services:
       - key: OPENAI_API_KEY
         sync: false # prompted for in the Render dashboard; never committed
 
-  # Streamlit UI that calls the API above. Same image, different start command.
+  # Streamlit UI that calls the API above. Same image; SERVICE=ui selects the page.
   - type: web
     name: gk-ask-demo-ui
     runtime: docker
     rootDir: ask-demo
     dockerfilePath: ./Dockerfile
     dockerContext: .
-    dockerCommand: sh -c "streamlit run demo_page.py --server.port $PORT --server.address 0.0.0.0 --server.headless true"
     plan: free
     envVars:
+      # start.sh runs the Streamlit page instead of the API when SERVICE=ui.
+      - key: SERVICE
+        value: ui
       # Public URL of gk-ask-demo-api. If Render gives that service a different
       # URL (shown on its dashboard page), update this value there.
       - key: API_BASE_URL

@@ -116,7 +116,8 @@ uvicorn stages.stage_3_guardrails_and_observability:app --host 127.0.0.1 --port 
 
 ## Run With Docker
 
-One image runs both services; the start command picks which one.
+One image runs both services. `start.sh` runs the API by default, or the Streamlit page
+when `SERVICE=ui`.
 
 ```bash
 docker compose up --build
@@ -133,8 +134,8 @@ Without Compose:
 ```bash
 docker build -t ask-demo .
 docker run --rm -p 8000:8000 --env-file .env ask-demo                      # API
-docker run --rm -p 8501:8501 -e PORT=8501 -e API_BASE_URL=http://host.docker.internal:8000 \
-  ask-demo sh -c 'streamlit run demo_page.py --server.port $PORT --server.address 0.0.0.0 --server.headless true'
+docker run --rm -p 8501:8501 -e SERVICE=ui -e PORT=8501 \
+  -e API_BASE_URL=http://host.docker.internal:8000 ask-demo                # page
 ```
 
 On Render, `render.yaml` (repo root) builds the same Dockerfile for both
