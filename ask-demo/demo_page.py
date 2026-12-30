@@ -68,7 +68,7 @@ def render_attempts(data: dict | str) -> None:
     for attempt in attempts:
         status = "passed" if attempt.get("ok") else "failed"
         title = f"Attempt {attempt.get('attempt')}: {attempt.get('step')} ({status})"
-        with st.expander(title, expanded=True):
+        with st.expander(title, expanded=not attempt.get("ok")):
             st.write(attempt.get("message"))
             if attempt.get("raw_output"):
                 st.markdown("**Raw model output**")
@@ -149,7 +149,7 @@ def render_response_summary(data: dict | str) -> None:
     metric_cols[3].metric("Cost", cost_text)
 
 
-st.set_page_config(page_title="/ask Demo", layout="centered")
+st.set_page_config(page_title="/ask Demo", layout="wide")
 st.title("`/ask` Demo")
 st.caption(
     "Ask a question and get a structured answer from a FastAPI `/ask` endpoint, "
@@ -160,49 +160,59 @@ base_url = st.sidebar.text_input(
     "API base URL", os.getenv("API_BASE_URL", "http://127.0.0.1:8000")
 )
 
-with st.form("ask_form"):
-    question = st.text_area(
-        "Question",
-        "What is Retrieval-Augmented Generation in one sentence?",
-        height=100,
-    )
-    model = st.selectbox("Model", MODELS, index=0)
-    temperature = st.slider(
-        "Temperature",
-        min_value=0.0,
-        max_value=1.0,
-        value=0.2,
-        step=0.1,
-        help="Low = consistent, to-the-point answers. High = more varied wording.",
-    )
-    force_bad = st.checkbox(
-        "Force a bad first response to demo validation + retry",
-        value=False,
-    )
-    submitted = st.form_submit_button("Ask", type="primary")
+# Left: ask and read the answer. Right: what happened under the hood.
+left, right = st.columns([3, 2], gap="large")
 
-payload = build_payload(question, model, temperature, force_bad)
+with left:
+    with st.form("ask_form"):
+        question = st.text_area(
+            "Question",
+            "What is Retrieval-Augmented Generation in one sentence?",
+            height=100,
+        )
+        model = st.selectbox("Model", MODELS, index=0)
+        temperature = st.slider(
+            "Temperature",
+            min_value=0.0,
+            max_value=1.0,
+            value=0.2,
+            step=0.1,
+            help="Low = consistent, to-the-point answers. High = more varied wording.",
+        )
+        force_bad = st.checkbox(
+            "Force a bad first response to demo validation + retry",
+            value=False,
+        )
+        submitted = st.form_submit_button("Ask", type="primary")
 
-with st.expander("Request (equivalent curl)"):
-    st.code(render_curl(base_url, payload), language="bash")
+    payload = build_payload(question, model, temperature, force_bad)
 
-col1, col2 = st.columns(2)
-with col1:
+    with st.expander("Request (equivalent curl)"):
+        st.code(render_curl(base_url, payload), language="bash")
+
     if st.button("Check API health"):
         status, data = call_json("GET", f"{base_url.rstrip('/')}/health")
         st.markdown(f"**HTTP {status}**" if status else "**Not connected**")
         show_data(data)
 
+data = None
 if submitted:
-    with st.spinner("Calling /ask..."):
-        # include_trace powers the two "What went into / came out of the model" sections.
-        status, data = call_json(
-            "POST", f"{base_url.rstrip('/')}/ask", {**payload, "include_trace": True}
-        )
-    st.markdown("### Response")
-    st.markdown(f"**HTTP {status}**" if status else "**Request failed**")
-    render_response_summary(data)
-    render_attempts(data)
-    render_trace(data)
-    with st.expander("Raw JSON (API response)"):
-        show_data(data)
+    with left:
+        with st.spinner("Calling /ask..."):
+            # include_trace powers the "What went into / came out of the model" sections.
+            status, data = call_json(
+                "POST", f"{base_url.rstrip('/')}/ask", {**payload, "include_trace": True}
+            )
+        st.markdown("### Response")
+        st.markdown(f"**HTTP {status}**" if status else "**Request failed**")
+        render_response_summary(data)
+
+with right:
+    st.markdown("### Under the hood")
+    if data is None:
+        st.caption("Ask a question to see the attempts, the exact model input and output, and the raw API response.")
+    else:
+        render_attempts(data)
+        render_trace(data)
+        with st.expander("Raw JSON (API response)"):
+            show_data(data)
