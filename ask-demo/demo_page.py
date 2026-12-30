@@ -47,6 +47,14 @@ def call_json(method: str, url: str, payload: dict | None = None) -> tuple[int, 
         return 0, {"error": str(exc)}
 
 
+def show_data(data: dict | str) -> None:
+    """Show JSON nicely, and plain-text error bodies without a parse error."""
+    if isinstance(data, (dict, list)):
+        st.json(data)
+    else:
+        st.code(str(data), language="text")
+
+
 def render_attempts(data: dict | str) -> None:
     if not isinstance(data, dict):
         return
@@ -125,7 +133,7 @@ with col1:
     if st.button("Check API health"):
         status, data = call_json("GET", f"{base_url.rstrip('/')}/health")
         st.markdown(f"**HTTP {status}**" if status else "**Not connected**")
-        st.json(data)
+        show_data(data)
 
 if submitted:
     with st.spinner("Calling /ask..."):
@@ -135,4 +143,4 @@ if submitted:
     render_response_summary(data)
     render_attempts(data)
     with st.expander("Raw JSON"):
-        st.json(data)
+        show_data(data)

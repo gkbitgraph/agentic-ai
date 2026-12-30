@@ -9,7 +9,9 @@ from pathlib import Path
 from typing import Literal
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+import openai
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from openai import OpenAI
 from pydantic import BaseModel, Field, ValidationError
 
@@ -59,6 +61,23 @@ class AskResponse(BaseModel):
     latency_ms: int
     cost_usd: float
     attempts: list[AttemptResult]
+
+
+@app.exception_handler(openai.OpenAIError)
+def openai_error_handler(request: Request, exc: openai.OpenAIError) -> JSONResponse:
+    """Turn OpenAI failures into a readable JSON error instead of a bare 500.
+
+    Messages are fixed text so no part of the API key is ever echoed back.
+    """
+    if isinstance(exc, openai.AuthenticationError):
+        status, detail = 502, "OpenAI rejected the API key. Check OPENAI_API_KEY on the API service."
+    elif isinstance(exc, openai.RateLimitError):
+        status, detail = 429, "OpenAI rate limit or quota exceeded. Check billing and usage limits."
+    elif isinstance(exc, openai.APIError):
+        status, detail = 502, f"OpenAI API error: {type(exc).__name__}."
+    else:
+        status, detail = 500, "OPENAI_API_KEY is not set on the API service."
+    return JSONResponse(status_code=status, content={"detail": detail})
 
 
 @app.get("/health")
