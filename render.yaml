@@ -1,7 +1,7 @@
 services:
   # FastAPI backend: POST /ask, GET /health, GET /docs
   - type: web
-    name: ask-demo-api
+    name: gk-ask-demo-api
     runtime: python
     rootDir: ask-demo
     plan: free
@@ -16,7 +16,7 @@ services:
 
   # Streamlit UI that calls the API above
   - type: web
-    name: ask-demo-ui
+    name: gk-ask-demo-ui
     runtime: python
     rootDir: ask-demo
     plan: free
@@ -25,7 +25,7 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.8
-      # Public URL of ask-demo-api. If Render gives that service a different
+      # Public URL of gk-ask-demo-api. If Render gives that service a different
       # URL (shown on its dashboard page), update this value there.
       - key: API_BASE_URL
-        value: https://ask-demo-api.onrender.com
+        value: https://gk-ask-demo-api.onrender.com
