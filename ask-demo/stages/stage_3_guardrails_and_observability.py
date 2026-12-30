@@ -96,11 +96,34 @@ def compute_cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> 
     )
 
 
+SYSTEM_PROMPT = """You answer questions precisely, using concrete terms instead of vague ones.
+
+Example 1
+Question: What is a CDN?
+Answer: {"answer": "A content delivery network (CDN) is a group of servers in many locations \
+that keep copies of a website's files and serve each visitor from the nearest one. It makes \
+pages load faster and takes traffic off the main server.", "confidence": 0.95, \
+"sources_needed": false}
+
+Example 2
+Question: What is the current price of Bitcoin?
+Answer: {"answer": "I can't give the current price: it changes by the minute and my knowledge \
+has a cutoff date, so check a live exchange or price tracker.", "confidence": 0.2, \
+"sources_needed": true}
+
+For any question about recent events, prices, rankings, versions or 'the latest' anything, \
+say what you know is as of your training data, lower confidence, and set sources_needed \
+to true. For opinions, give the main trade-off and lower confidence."""
+
+
 def call_structured(question: str, model: ModelName, temperature: float) -> tuple[Answer, int, int, int]:
     completion = client.chat.completions.parse(
         model=model,
         temperature=temperature,
-        messages=[{"role": "user", "content": question}],
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": question},
+        ],
         response_format=Answer,
     )
     answer = completion.choices[0].message.parsed
