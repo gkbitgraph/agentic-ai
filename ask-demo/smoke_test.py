@@ -28,6 +28,7 @@ FINAL_RESPONSE_FIELDS = {
     "answer",
     "tokens_used",
     "model",
+    "temperature",
     "latency_ms",
     "cost_usd",
     "attempts",
@@ -194,14 +195,14 @@ TESTS: list[tuple[str, str, Contract, Live]] = [
     (
         "Stage 3: guardrails + observability",
         "stages.stage_3_guardrails_and_observability",
-        lambda b: contract_check(b, {"question", "model", "force_bad"}, FINAL_RESPONSE_FIELDS, ANSWER_FIELDS),
+        lambda b: contract_check(b, {"question", "model", "temperature", "force_bad"}, FINAL_RESPONSE_FIELDS, ANSWER_FIELDS),
         live_guardrails,
     ),
     (
         "Final: main.py",
         "main",
         lambda b: contract_check(
-            b, {"question", "model", "force_bad"}, FINAL_RESPONSE_FIELDS, ANSWER_FIELDS, needs_health=True
+            b, {"question", "model", "temperature", "force_bad"}, FINAL_RESPONSE_FIELDS, ANSWER_FIELDS, needs_health=True
         ),
         live_guardrails,
     ),

@@ -23,8 +23,10 @@ load_dotenv(THIS_DIR.parent / ".env")
 app = FastAPI(title="Week 1 v2 /ask Demo")
 _client: OpenAI | None = None
 
-ModelName = Literal["gpt-4o-mini", "gpt-4o", "gpt-5.4-mini", "o3-mini"]
+ModelName = Literal["gpt-4o-mini", "gpt-4o", "o3-mini", "gpt-5.4-mini"]
 DEFAULT_MODEL: ModelName = "gpt-4o-mini"
+# Low temperature = more consistent, less padded answers for factual questions.
+DEFAULT_TEMPERATURE = 0.2
 MODEL_PRICES_PER_1K: dict[str, tuple[float, float]] = {
     "gpt-4o": (0.0025, 0.01),
     "gpt-4o-mini": (0.00015, 0.0006),
@@ -36,14 +38,35 @@ MODEL_PRICES_PER_1K: dict[str, tuple[float, float]] = {
 class Answer(BaseModel):
     """The model output shape we want every caller to receive."""
 
-    answer: str = Field(min_length=1)
-    confidence: float = Field(ge=0.0, le=1.0)
-    sources_needed: bool
+    answer: str = Field(
+        min_length=1,
+        description="One precise sentence that directly answers the question.",
+    )
+    confidence: float = Field(
+        ge=0.0,
+        le=1.0,
+        description=(
+            "How sure you are that the answer is correct, from 0 to 1. "
+            "Use lower values for opinions, ambiguous questions, or facts you are unsure of."
+        ),
+    )
+    sources_needed: bool = Field(
+        description=(
+            "True if the answer is time-sensitive, may have changed since your training data, "
+            "or should be checked against an external source."
+        ),
+    )
 
 
 class AskRequest(BaseModel):
     question: str = Field(min_length=1)
     model: ModelName | None = None
+    temperature: float = Field(
+        default=DEFAULT_TEMPERATURE,
+        ge=0.0,
+        le=2.0,
+        description="Randomness of the answer: 0 = most consistent, higher = more varied.",
+    )
     force_bad: bool = False
 
 
@@ -60,6 +83,7 @@ class AskResponse(BaseModel):
     answer: Answer
     tokens_used: int
     model: str
+    temperature: float
     latency_ms: int
     cost_usd: float
     attempts: list[AttemptResult]
@@ -137,9 +161,10 @@ def usage_counts(completion) -> tuple[int, int, int]:
     return usage.total_tokens, usage.prompt_tokens, usage.completion_tokens
 
 
-def call_structured_model(question: str, model: ModelName) -> tuple[Answer, int, int, int]:
+def call_structured_model(question: str, model: ModelName, temperature: float) -> tuple[Answer, int, int, int]:
     completion = get_client().chat.completions.parse(
         model=model,
+        temperature=temperature,
         messages=[{"role": "user", "content": question}],
         response_format=Answer,
     )
@@ -152,11 +177,12 @@ def call_structured_model(question: str, model: ModelName) -> tuple[Answer, int,
     return parsed, total_tokens, prompt_tokens, completion_tokens
 
 
-def call_malformed_json_once(question: str, model: ModelName) -> tuple[str, int, int, int]:
+def call_malformed_json_once(question: str, model: ModelName, temperature: float) -> tuple[str, int, int, int]:
     """Demo-only path: force one malformed response so students can see retry."""
 
     completion = get_client().chat.completions.create(
         model=model,
+        temperature=temperature,
         messages=[
             {
                 "role": "user",
@@ -188,7 +214,7 @@ def ask(body: AskRequest) -> AskResponse:
         try:
             if body.force_bad and attempt == 0:
                 raw, tokens_used, prompt_tokens, completion_tokens = call_malformed_json_once(
-                    body.question, model
+                    body.question, model, body.temperature
                 )
                 total_tokens_used += tokens_used
                 total_prompt_tokens += prompt_tokens
@@ -221,7 +247,7 @@ def ask(body: AskRequest) -> AskResponse:
                 )
             else:
                 answer, tokens_used, prompt_tokens, completion_tokens = call_structured_model(
-                    body.question, model
+                    body.question, model, body.temperature
                 )
                 total_tokens_used += tokens_used
                 total_prompt_tokens += prompt_tokens
@@ -243,6 +269,7 @@ def ask(body: AskRequest) -> AskResponse:
                 answer=answer,
                 tokens_used=total_tokens_used,
                 model=model,
+                temperature=body.temperature,
                 latency_ms=latency_ms,
                 cost_usd=round(cost_usd, 6),
                 attempts=attempts,
