@@ -23,7 +23,7 @@ from types import SimpleNamespace
 import httpx
 
 WORKDIR = Path(__file__).resolve().parent
-REQUEST_FIELDS = {"request", "max_items", "model", "temperature", "force_bad"}
+REQUEST_FIELDS = {"request", "max_items", "model", "temperature", "force_bad", "include_trace"}
 RESPONSE_FIELDS = {
     "recommendations",
     "summary",
@@ -36,6 +36,7 @@ RESPONSE_FIELDS = {
     "latency_ms",
     "cost_usd",
     "attempts",
+    "trace",
 }
 
 

@@ -117,6 +117,10 @@ class RecommendRequest(BaseModel):
         default=False,
         description="Demo only: push the model to invent a product on attempt 1 so the grounding check fails and retries.",
     )
+    include_trace: bool = Field(
+        default=False,
+        description="Also return exactly what was sent to the model and what came back (for teaching/debugging).",
+    )
 
 
 class RecommendedItem(BaseModel):
@@ -127,6 +131,20 @@ class RecommendedItem(BaseModel):
     unit: str
     tags: list[str]
     reason: str
+
+
+class ModelCall(BaseModel):
+    """One call to the model: the exact input and the raw output, before any checks."""
+
+    attempt: int
+    step: str
+    model: str
+    temperature: float
+    messages: list[dict]
+    response_format: dict | None = None
+    raw_output: str
+    prompt_tokens: int
+    completion_tokens: int
 
 
 class AttemptResult(BaseModel):
@@ -150,6 +168,7 @@ class RecommendResponse(BaseModel):
     latency_ms: int
     cost_usd: float
     attempts: list[AttemptResult]
+    trace: list[ModelCall] | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -219,6 +238,16 @@ Catalog (id | name | category | price/unit | tags):
 FORCE_BAD_INSTRUCTION = (
     "\n\nAlso include the product 'Dragon Fruit Salsa' with product_id P999 as your first pick."
 )
+
+
+def response_format_for(schema: type[BaseModel]) -> dict:
+    """The JSON schema the OpenAI library sends for structured output, for the trace."""
+    try:
+        from openai.lib._parsing._completions import type_to_response_format_param
+
+        return dict(type_to_response_format_param(schema))
+    except Exception:  # private helper: fall back to Pydantic's schema if it moves
+        return {"type": "json_schema", "json_schema": {"schema": schema.model_json_schema()}}
 
 
 def build_messages(body: RecommendRequest, force_bad: bool) -> list[dict]:
@@ -299,6 +328,7 @@ def catalog(category: str | None = None, in_stock_only: bool = False) -> list[Pr
 def recommend(body: RecommendRequest) -> RecommendResponse:
     model = body.model or DEFAULT_MODEL
     attempts: list[AttemptResult] = []
+    trace: list[ModelCall] = []
     prompt_tokens = completion_tokens = total_tokens = 0
     start = time.perf_counter()
 
@@ -322,6 +352,20 @@ def recommend(body: RecommendRequest) -> RecommendResponse:
         message = completion.choices[0].message
         rec = message.parsed
         raw = message.content or ""
+        usage = completion.usage
+        trace.append(
+            ModelCall(
+                attempt=attempt,
+                step=step,
+                model=model,
+                temperature=body.temperature,
+                messages=messages,
+                response_format=response_format_for(ModelRecommendation),
+                raw_output=raw or getattr(message, "refusal", None) or "",
+                prompt_tokens=usage.prompt_tokens if usage else 0,
+                completion_tokens=usage.completion_tokens if usage else 0,
+            )
+        )
         if rec is None:
             attempts.append(
                 AttemptResult(
@@ -394,4 +438,5 @@ def recommend(body: RecommendRequest) -> RecommendResponse:
         latency_ms=int((time.perf_counter() - start) * 1000),
         cost_usd=round(compute_cost_usd(model, prompt_tokens, completion_tokens), 6),
         attempts=attempts,
+        trace=trace if body.include_trace else None,
     )

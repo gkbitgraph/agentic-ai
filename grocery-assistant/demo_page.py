@@ -99,6 +99,46 @@ def render_recommendations(data: dict) -> None:
     st.caption(f"confidence: {data.get('confidence')}")
 
 
+ROLE_LABELS = {
+    "system": "System prompt (includes the catalog)",
+    "user": "User message",
+    "assistant": "Assistant message (the model's previous answer)",
+}
+
+
+def render_trace(data: dict) -> None:
+    """Two collapsed sections: the exact model input, and the raw model output."""
+    calls = data.get("trace") or []
+    if not calls:
+        return
+
+    with st.expander("What went into the model"):
+        st.caption(
+            "The exact request sent to OpenAI on each call. On a retry you can see the model's "
+            "previous answer and the list of problems the API sent back to it."
+        )
+        for call in calls:
+            st.markdown(
+                f"**Call {call['attempt']}: {call['step']}**: `{call['model']}`, "
+                f"temperature {call['temperature']}"
+            )
+            for message in call["messages"]:
+                st.markdown(f"*{ROLE_LABELS.get(message['role'], message['role'])}*")
+                st.code(message["content"], language="text", wrap_lines=True)
+            if call.get("response_format"):
+                st.markdown("*Response format (JSON schema)*")
+                st.json(call["response_format"], expanded=False)
+
+    with st.expander("What came out of the model"):
+        st.caption("The raw output on each call, before the catalog check. The model returns ids only.")
+        for call in calls:
+            st.markdown(
+                f"**Call {call['attempt']}: {call['step']}**: "
+                f"{call['prompt_tokens']} input + {call['completion_tokens']} output tokens"
+            )
+            st.code(call["raw_output"] or "(empty)", language="json", wrap_lines=True)
+
+
 def render_attempts(data: dict) -> None:
     attempts = data.get("attempts", [])
     if not attempts:
@@ -173,11 +213,15 @@ if st.button("Check API health"):
 
 if submitted:
     with st.spinner("Finding products..."):
-        status, data = call_json("POST", f"{base_url.rstrip('/')}/recommend", payload)
+        # include_trace powers the two "What went into / came out of the model" sections.
+        status, data = call_json(
+            "POST", f"{base_url.rstrip('/')}/recommend", {**payload, "include_trace": True}
+        )
     st.markdown("### Recommendations")
     st.markdown(f"**HTTP {status}**" if status else "**Request failed**")
     if not render_error(data):
         render_recommendations(data)
         render_attempts(data)
-    with st.expander("Raw JSON"):
+        render_trace(data)
+    with st.expander("Raw JSON (API response)"):
         show_data(data)
