@@ -22,12 +22,12 @@ load_dotenv(THIS_DIR.parent / ".env")
 app = FastAPI(title="Week 1 v2 /ask Demo")
 _client: OpenAI | None = None
 
-ModelName = Literal["gpt-4o-mini", "gpt-4o", "o3-mini"]
+ModelName = Literal["gpt-4o-mini", "gpt-4o", "gpt-5.4-mini"]
 DEFAULT_MODEL: ModelName = "gpt-4o-mini"
 MODEL_PRICES_PER_1K: dict[str, tuple[float, float]] = {
     "gpt-4o": (0.0025, 0.01),
     "gpt-4o-mini": (0.00015, 0.0006),
-    "o3-mini": (0.0011, 0.0044),
+    "gpt-5.4-mini": (0.00075, 0.0045),
 }
 
 

@@ -10,7 +10,7 @@ import os
 import httpx
 import streamlit as st
 
-MODELS = ["gpt-4o-mini", "gpt-4o", "o3-mini"]
+MODELS = ["gpt-4o-mini", "gpt-4o", "gpt-5.4-mini"]
 
 
 def build_payload(question: str, model: str, force_bad: bool) -> dict:
