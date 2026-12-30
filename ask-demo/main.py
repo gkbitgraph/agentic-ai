@@ -40,7 +40,11 @@ class Answer(BaseModel):
 
     answer: str = Field(
         min_length=1,
-        description="One precise sentence that directly answers the question.",
+        description=(
+            "One or two precise sentences that directly answer the question. "
+            "For a definition: say what it is, how it works, and why it is used. "
+            "Prefer concrete terms over vague ones like 'enhance', 'enriched' or 'improve'."
+        ),
     )
     confidence: float = Field(
         ge=0.0,
