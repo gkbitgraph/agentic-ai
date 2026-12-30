@@ -4,6 +4,7 @@ Run:
   uvicorn main:app --host 127.0.0.1 --port 8000 --reload
 """
 
+import re
 import time
 from pathlib import Path
 from typing import Literal
@@ -63,21 +64,47 @@ class AskResponse(BaseModel):
     attempts: list[AttemptResult]
 
 
+_KEY_PATTERN = re.compile(r"sk-[A-Za-z0-9_\-*]{4,}")
+
+
+def _safe_message(exc: Exception) -> str:
+    """OpenAI's own error text, with anything that looks like an API key hidden."""
+    message = getattr(exc, "message", None) or str(exc)
+    return _KEY_PATTERN.sub("sk-***", message)
+
+
 @app.exception_handler(openai.OpenAIError)
 def openai_error_handler(request: Request, exc: openai.OpenAIError) -> JSONResponse:
-    """Turn OpenAI failures into a readable JSON error instead of a bare 500.
+    """Return OpenAI failures as JSON with the real reason, instead of a bare 500.
 
-    Messages are fixed text so no part of the API key is ever echoed back.
+    Auth errors use fixed text because OpenAI's message includes part of the key.
     """
+    error_type = type(exc).__name__
     if isinstance(exc, openai.AuthenticationError):
-        status, detail = 502, "OpenAI rejected the API key. Check OPENAI_API_KEY on the API service."
+        status = 502
+        detail = "OpenAI rejected the API key. Check OPENAI_API_KEY on the API service."
     elif isinstance(exc, openai.RateLimitError):
-        status, detail = 429, "OpenAI rate limit or quota exceeded. Check billing and usage limits."
+        status = 429
+        detail = f"OpenAI rate limit or quota exceeded: {_safe_message(exc)}"
+    elif isinstance(exc, openai.APIStatusError):
+        # e.g. 404 "The model `o3-mini` has been deprecated..."
+        status = 502
+        detail = f"OpenAI returned HTTP {exc.status_code}: {_safe_message(exc)}"
     elif isinstance(exc, openai.APIError):
-        status, detail = 502, f"OpenAI API error: {type(exc).__name__}."
+        # Connection errors and timeouts: no HTTP status from OpenAI.
+        status = 502
+        detail = f"Could not reach OpenAI: {_safe_message(exc)}"
+    elif "api_key" in str(exc):
+        status = 500
+        detail = "OPENAI_API_KEY is not set on the API service."
     else:
-        status, detail = 500, "OPENAI_API_KEY is not set on the API service."
-    return JSONResponse(status_code=status, content={"detail": detail})
+        # Other client-side errors, e.g. structured output cut off for length.
+        status = 502
+        detail = _safe_message(exc)
+    return JSONResponse(
+        status_code=status,
+        content={"detail": detail, "error_type": error_type},
+    )
 
 
 @app.get("/health")

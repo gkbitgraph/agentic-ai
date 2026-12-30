@@ -78,7 +78,15 @@ def render_attempts(data: dict | str) -> None:
 
 
 def render_response_summary(data: dict | str) -> None:
-    if not isinstance(data, dict) or "error" in data:
+    if isinstance(data, dict) and ("error" in data or "detail" in data):
+        message = data.get("error") or data.get("detail")
+        if not isinstance(message, str):  # FastAPI 422 gives a list of field errors
+            message = json.dumps(message, indent=2)
+        error_type = data.get("error_type")
+        st.error(f"**{error_type}:** {message}" if error_type else message)
+        return
+    if not isinstance(data, dict):
+        st.error(str(data))
         return
 
     answer = data.get("answer")
