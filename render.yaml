@@ -29,3 +29,33 @@ services:
       # URL (shown on its dashboard page), update this value there.
       - key: API_BASE_URL
         value: https://gk-ask-demo-api.onrender.com
+
+  # Grocery shopping assistant API: POST /recommend, GET /catalog, GET /health
+  - type: web
+    name: gk-grocery-api
+    runtime: python
+    rootDir: grocery-assistant
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: OPENAI_API_KEY
+        sync: false # prompted for in the Render dashboard; never committed
+
+  # Streamlit UI for the grocery assistant
+  - type: web
+    name: gk-grocery-ui
+    runtime: python
+    rootDir: grocery-assistant
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: streamlit run demo_page.py --server.port $PORT --server.address 0.0.0.0 --server.headless true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      # Public URL of gk-grocery-api. Update here if Render assigns a different URL.
+      - key: API_BASE_URL
+        value: https://gk-grocery-api.onrender.com
