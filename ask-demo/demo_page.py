@@ -78,6 +78,44 @@ def render_attempts(data: dict | str) -> None:
                 st.code(attempt["validation_error"], language="text")
 
 
+ROLE_LABELS = {"system": "System prompt", "user": "User message", "assistant": "Assistant message"}
+
+
+def render_trace(data: dict | str) -> None:
+    """Two collapsed sections: the exact model input, and the raw model output."""
+    if not isinstance(data, dict) or not data.get("trace"):
+        return
+    calls = data["trace"]
+
+    with st.expander("What went into the model"):
+        st.caption(
+            "The exact request sent to OpenAI on each call: messages, settings and the JSON "
+            "schema. The schema's field descriptions are instructions the model reads too."
+        )
+        for call in calls:
+            st.markdown(
+                f"**Call {call['attempt']}: {call['step']}**: `{call['model']}`, "
+                f"temperature {call['temperature']}"
+            )
+            for message in call["messages"]:
+                st.markdown(f"*{ROLE_LABELS.get(message['role'], message['role'])}*")
+                st.code(message["content"], language="text", wrap_lines=True)
+            if call.get("response_format"):
+                st.markdown("*Response format (JSON schema)*")
+                st.json(call["response_format"], expanded=False)
+            else:
+                st.markdown("*Response format:* none (free-form text, so nothing forces valid JSON)")
+
+    with st.expander("What came out of the model"):
+        st.caption("The raw text the model returned on each call, before Pydantic validated it.")
+        for call in calls:
+            st.markdown(
+                f"**Call {call['attempt']}: {call['step']}**: "
+                f"{call['prompt_tokens']} input + {call['completion_tokens']} output tokens"
+            )
+            st.code(call["raw_output"] or "(empty)", language="json", wrap_lines=True)
+
+
 def render_response_summary(data: dict | str) -> None:
     if isinstance(data, dict) and ("error" in data or "detail" in data):
         message = data.get("error") or data.get("detail")
@@ -157,10 +195,14 @@ with col1:
 
 if submitted:
     with st.spinner("Calling /ask..."):
-        status, data = call_json("POST", f"{base_url.rstrip('/')}/ask", payload)
+        # include_trace powers the two "What went into / came out of the model" sections.
+        status, data = call_json(
+            "POST", f"{base_url.rstrip('/')}/ask", {**payload, "include_trace": True}
+        )
     st.markdown("### Response")
     st.markdown(f"**HTTP {status}**" if status else "**Request failed**")
     render_response_summary(data)
     render_attempts(data)
-    with st.expander("Raw JSON"):
+    render_trace(data)
+    with st.expander("Raw JSON (API response)"):
         show_data(data)

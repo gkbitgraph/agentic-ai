@@ -72,6 +72,24 @@ class AskRequest(BaseModel):
         description="Randomness of the answer: 0 = most consistent, higher = more varied.",
     )
     force_bad: bool = False
+    include_trace: bool = Field(
+        default=False,
+        description="Also return exactly what was sent to the model and what came back (for teaching/debugging).",
+    )
+
+
+class ModelCall(BaseModel):
+    """One call to the model: the exact input and the raw output, before validation."""
+
+    attempt: int
+    step: str
+    model: str
+    temperature: float
+    messages: list[dict]
+    response_format: dict | None = None
+    raw_output: str
+    prompt_tokens: int
+    completion_tokens: int
 
 
 class AttemptResult(BaseModel):
@@ -91,6 +109,7 @@ class AskResponse(BaseModel):
     latency_ms: int
     cost_usd: float
     attempts: list[AttemptResult]
+    trace: list[ModelCall] | None = None
 
 
 _KEY_PATTERN = re.compile(r"sk-[A-Za-z0-9_\-*]{4,}")
@@ -185,45 +204,87 @@ say what you know is as of your training data, lower confidence, and set sources
 to true. For opinions, give the main trade-off and lower confidence."""
 
 
-def call_structured_model(question: str, model: ModelName, temperature: float) -> tuple[Answer, int, int, int]:
+def response_format_for(schema: type[BaseModel]) -> dict:
+    """The JSON schema the OpenAI library sends for structured output, for the trace."""
+    try:
+        from openai.lib._parsing._completions import type_to_response_format_param
+
+        return dict(type_to_response_format_param(schema))
+    except Exception:  # private helper: fall back to Pydantic's schema if it moves
+        return {"type": "json_schema", "json_schema": {"schema": schema.model_json_schema()}}
+
+
+def call_structured_model(
+    question: str, model: ModelName, temperature: float, trace: list[ModelCall], attempt: int
+) -> tuple[Answer, int, int, int]:
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": question},
+    ]
     completion = get_client().chat.completions.parse(
         model=model,
         temperature=temperature,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": question},
-        ],
+        messages=messages,
         response_format=Answer,
     )
 
-    parsed = completion.choices[0].message.parsed
-    if parsed is None:
-        raise ValueError("Model returned no parseable structured output")
-
+    message = completion.choices[0].message
     total_tokens, prompt_tokens, completion_tokens = usage_counts(completion)
-    return parsed, total_tokens, prompt_tokens, completion_tokens
+    trace.append(
+        ModelCall(
+            attempt=attempt,
+            step="structured_output",
+            model=model,
+            temperature=temperature,
+            messages=messages,
+            response_format=response_format_for(Answer),
+            raw_output=message.content or message.refusal or "",
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
+    )
+
+    if message.parsed is None:
+        raise ValueError("Model returned no parseable structured output")
+    return message.parsed, total_tokens, prompt_tokens, completion_tokens
 
 
-def call_malformed_json_once(question: str, model: ModelName, temperature: float) -> tuple[str, int, int, int]:
+def call_malformed_json_once(
+    question: str, model: ModelName, temperature: float, trace: list[ModelCall], attempt: int
+) -> tuple[str, int, int, int]:
     """Demo-only path: force one malformed response so students can see retry."""
 
+    messages = [
+        {
+            "role": "user",
+            "content": (
+                f"{question}\n\n"
+                "Reply with ONLY JSON using keys answer, confidence, sources_needed. "
+                "Set confidence to the string 'very high' instead of a number."
+            ),
+        }
+    ]
     completion = get_client().chat.completions.create(
         model=model,
         temperature=temperature,
-        messages=[
-            {
-                "role": "user",
-                "content": (
-                    f"{question}\n\n"
-                    "Reply with ONLY JSON using keys answer, confidence, sources_needed. "
-                    "Set confidence to the string 'very high' instead of a number."
-                ),
-            }
-        ],
+        messages=messages,
     )
 
     raw = completion.choices[0].message.content or ""
     total_tokens, prompt_tokens, completion_tokens = usage_counts(completion)
+    trace.append(
+        ModelCall(
+            attempt=attempt,
+            step="forced_bad_json",
+            model=model,
+            temperature=temperature,
+            messages=messages,
+            response_format=None,  # free-form text: no schema on this call
+            raw_output=raw,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
+    )
     return raw, total_tokens, prompt_tokens, completion_tokens
 
 
@@ -235,13 +296,14 @@ def ask(body: AskRequest) -> AskResponse:
     total_tokens_used = 0
     total_prompt_tokens = 0
     total_completion_tokens = 0
+    trace: list[ModelCall] = []
     start = time.perf_counter()
 
     for attempt in range(2):
         try:
             if body.force_bad and attempt == 0:
                 raw, tokens_used, prompt_tokens, completion_tokens = call_malformed_json_once(
-                    body.question, model, body.temperature
+                    body.question, model, body.temperature, trace, attempt + 1
                 )
                 total_tokens_used += tokens_used
                 total_prompt_tokens += prompt_tokens
@@ -274,7 +336,7 @@ def ask(body: AskRequest) -> AskResponse:
                 )
             else:
                 answer, tokens_used, prompt_tokens, completion_tokens = call_structured_model(
-                    body.question, model, body.temperature
+                    body.question, model, body.temperature, trace, attempt + 1
                 )
                 total_tokens_used += tokens_used
                 total_prompt_tokens += prompt_tokens
@@ -300,6 +362,7 @@ def ask(body: AskRequest) -> AskResponse:
                 latency_ms=latency_ms,
                 cost_usd=round(cost_usd, 6),
                 attempts=attempts,
+                trace=trace if body.include_trace else None,
             )
         except (ValidationError, ValueError) as exc:
             last_error = str(exc)
