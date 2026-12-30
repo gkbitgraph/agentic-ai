@@ -1,0 +1,14 @@
+# Secrets: never bake the API key into the image. Pass it as an env var instead.
+.env
+
+# Local environments and caches
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Not needed at runtime
+.git/
+Dockerfile
+.dockerignore
+docker-compose.yml

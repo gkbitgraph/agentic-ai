@@ -114,6 +114,32 @@ uvicorn stages.stage_2_structured_output:app --host 127.0.0.1 --port 8000 --relo
 uvicorn stages.stage_3_guardrails_and_observability:app --host 127.0.0.1 --port 8000 --reload
 ```
 
+## Run With Docker
+
+One image runs both services; the start command picks which one.
+
+```bash
+docker compose up --build
+```
+
+- API: http://localhost:8000/docs
+- Page: http://localhost:8501
+
+`docker-compose.yml` reads `OPENAI_API_KEY` from `.env` at runtime. `.dockerignore` keeps
+`.env` out of the image, so the key is never baked in.
+
+Without Compose:
+
+```bash
+docker build -t ask-demo .
+docker run --rm -p 8000:8000 --env-file .env ask-demo                      # API
+docker run --rm -p 8501:8501 -e PORT=8501 -e API_BASE_URL=http://host.docker.internal:8000 \
+  ask-demo sh -c 'streamlit run demo_page.py --server.port $PORT --server.address 0.0.0.0 --server.headless true'
+```
+
+On Render, `render.yaml` (repo root) builds the same Dockerfile for both
+`gk-ask-demo-api` and `gk-ask-demo-ui`.
+
 ## Smoke Test
 
 This starts each stage API and the final API in turn. For each one it checks that `/docs`

@@ -1,30 +1,28 @@
 services:
   # FastAPI backend: POST /ask, GET /health, GET /docs
+  # Built from ask-demo/Dockerfile; runs the image's default command (uvicorn).
   - type: web
     name: gk-ask-demo-api
-    runtime: python
+    runtime: docker
     rootDir: ask-demo
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
     plan: free
-    buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     envVars:
-      - key: PYTHON_VERSION
-        value: 3.12.8
       - key: OPENAI_API_KEY
         sync: false # prompted for in the Render dashboard; never committed
 
-  # Streamlit UI that calls the API above
+  # Streamlit UI that calls the API above. Same image, different start command.
   - type: web
     name: gk-ask-demo-ui
-    runtime: python
+    runtime: docker
     rootDir: ask-demo
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    dockerCommand: sh -c "streamlit run demo_page.py --server.port $PORT --server.address 0.0.0.0 --server.headless true"
     plan: free
-    buildCommand: pip install -r requirements.txt
-    startCommand: streamlit run demo_page.py --server.port $PORT --server.address 0.0.0.0 --server.headless true
     envVars:
-      - key: PYTHON_VERSION
-        value: 3.12.8
       # Public URL of gk-ask-demo-api. If Render gives that service a different
       # URL (shown on its dashboard page), update this value there.
       - key: API_BASE_URL
