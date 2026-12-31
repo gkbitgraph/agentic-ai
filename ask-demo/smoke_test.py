@@ -120,6 +120,9 @@ def contract_check(
     if needs_health:
         status = httpx.get(f"{base}/health", timeout=2.0).status_code
         ok &= check(status == 200, f"GET /health HTTP {status}")
+        # Token budget: an oversized question is rejected before any model call.
+        status = httpx.post(f"{base}/ask", json={"question": "x" * 1001}, timeout=5.0).status_code
+        ok &= check(status == 422, f"1001-character question rejected (HTTP {status})")
     return ok
 
 
@@ -204,7 +207,7 @@ TESTS: list[tuple[str, str, Contract, Live]] = [
         lambda b: contract_check(
             b,
             {"question", "model", "temperature", "force_bad", "include_trace"},
-            FINAL_RESPONSE_FIELDS | {"trace"},
+            FINAL_RESPONSE_FIELDS | {"trace", "seed", "budget", "fallback"},
             ANSWER_FIELDS,
             needs_health=True,
         ),

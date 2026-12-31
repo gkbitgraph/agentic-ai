@@ -11,7 +11,7 @@ from typing import Literal
 
 from dotenv import load_dotenv
 import openai
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from openai import OpenAI
 from pydantic import BaseModel, Field, ValidationError
@@ -27,6 +27,15 @@ ModelName = Literal["gpt-4o-mini", "gpt-4o", "o3-mini", "gpt-5.4-mini"]
 DEFAULT_MODEL: ModelName = "gpt-4o-mini"
 # Low temperature = more consistent, less padded answers for factual questions.
 DEFAULT_TEMPERATURE = 0.2
+# Same seed on every call: OpenAI tries (but doesn't guarantee) to return the same output
+# for the same input, settings and seed.
+SEED = 42
+
+# Token budget. Questions over the limit are rejected (422) before any tokens are spent;
+# answers are capped per call. Typical answers use about 80-120 output tokens.
+MAX_QUESTION_CHARS = 1000
+MAX_OUTPUT_TOKENS = 300
+
 MODEL_PRICES_PER_1K: dict[str, tuple[float, float]] = {
     "gpt-4o": (0.0025, 0.01),
     "gpt-4o-mini": (0.00015, 0.0006),
@@ -63,7 +72,11 @@ class Answer(BaseModel):
 
 
 class AskRequest(BaseModel):
-    question: str = Field(min_length=1)
+    question: str = Field(
+        min_length=1,
+        max_length=MAX_QUESTION_CHARS,
+        description=f"The question, up to {MAX_QUESTION_CHARS} characters.",
+    )
     model: ModelName | None = None
     temperature: float = Field(
         default=DEFAULT_TEMPERATURE,
@@ -85,6 +98,8 @@ class ModelCall(BaseModel):
     step: str
     model: str
     temperature: float
+    seed: int
+    max_output_tokens: int
     messages: list[dict]
     response_format: dict | None = None
     raw_output: str
@@ -101,13 +116,25 @@ class AttemptResult(BaseModel):
     validation_error: str | None = None
 
 
+class TokenBudget(BaseModel):
+    """The limits applied to this request and how much of them was used."""
+
+    max_question_chars: int
+    max_output_tokens_per_call: int
+    output_tokens_used: int  # across all calls, including failed attempts
+    calls: int
+
+
 class AskResponse(BaseModel):
     answer: Answer
     tokens_used: int
-    model: str
+    model: str  # the model that produced the returned answer
     temperature: float
+    seed: int
     latency_ms: int
-    cost_usd: float
+    cost_usd: float  # all calls, each priced at its own model's rate
+    budget: TokenBudget
+    fallback: str | None = None  # None, "model:<name>" or "safe_answer"
     attempts: list[AttemptResult]
     trace: list[ModelCall] | None = None
 
@@ -177,13 +204,6 @@ def compute_cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> 
     )
 
 
-def usage_counts(completion) -> tuple[int, int, int]:
-    usage = completion.usage
-    if usage is None:
-        return 0, 0, 0
-    return usage.total_tokens, usage.prompt_tokens, usage.completion_tokens
-
-
 SYSTEM_PROMPT = """You answer questions precisely, using concrete terms instead of vague ones.
 
 Example 1
@@ -214,46 +234,76 @@ def response_format_for(schema: type[BaseModel]) -> dict:
         return {"type": "json_schema", "json_schema": {"schema": schema.model_json_schema()}}
 
 
+def record_call(
+    trace: list[ModelCall],
+    attempt: int,
+    step: str,
+    model: str,
+    temperature: float,
+    messages: list[dict],
+    response_format: dict | None,
+    completion,
+) -> str:
+    """Add one model call to the trace and return its raw text output."""
+    message = completion.choices[0].message
+    raw = message.content or getattr(message, "refusal", None) or ""
+    usage = completion.usage
+    trace.append(
+        ModelCall(
+            attempt=attempt,
+            step=step,
+            model=model,
+            temperature=temperature,
+            seed=SEED,
+            max_output_tokens=MAX_OUTPUT_TOKENS,
+            messages=messages,
+            response_format=response_format,
+            raw_output=raw,
+            prompt_tokens=usage.prompt_tokens if usage else 0,
+            completion_tokens=usage.completion_tokens if usage else 0,
+        )
+    )
+    return raw
+
+
 def call_structured_model(
-    question: str, model: ModelName, temperature: float, trace: list[ModelCall], attempt: int
-) -> tuple[Answer, int, int, int]:
+    question: str, model: str, temperature: float, trace: list[ModelCall], attempt: int, step: str
+) -> Answer:
+    """Normal path: system prompt + question, structured output, capped and seeded."""
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": question},
     ]
-    completion = get_client().chat.completions.parse(
-        model=model,
-        temperature=temperature,
-        messages=messages,
-        response_format=Answer,
-    )
-
-    message = completion.choices[0].message
-    total_tokens, prompt_tokens, completion_tokens = usage_counts(completion)
-    trace.append(
-        ModelCall(
-            attempt=attempt,
-            step="structured_output",
+    try:
+        completion = get_client().chat.completions.parse(
             model=model,
             temperature=temperature,
+            seed=SEED,
+            max_completion_tokens=MAX_OUTPUT_TOKENS,
             messages=messages,
-            response_format=response_format_for(Answer),
-            raw_output=message.content or message.refusal or "",
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
+            response_format=Answer,
         )
-    )
+    except openai.LengthFinishReasonError as exc:
+        # The answer hit the output budget mid-JSON. Keep the cut-off output in the
+        # trace (its tokens were still paid for), then treat it as a failed attempt.
+        record_call(trace, attempt, step, model, temperature, messages,
+                    response_format_for(Answer), exc.completion)
+        raise ValueError(
+            f"Answer was cut off at the {MAX_OUTPUT_TOKENS}-token output budget"
+        ) from exc
 
-    if message.parsed is None:
-        raise ValueError("Model returned no parseable structured output")
-    return message.parsed, total_tokens, prompt_tokens, completion_tokens
+    record_call(trace, attempt, step, model, temperature, messages,
+                response_format_for(Answer), completion)
+    parsed = completion.choices[0].message.parsed
+    if parsed is None:
+        raise ValueError("Model returned no parseable structured output (possibly a refusal)")
+    return parsed
 
 
 def call_malformed_json_once(
-    question: str, model: ModelName, temperature: float, trace: list[ModelCall], attempt: int
-) -> tuple[str, int, int, int]:
+    question: str, model: str, temperature: float, trace: list[ModelCall], attempt: int
+) -> str:
     """Demo-only path: force one malformed response so students can see retry."""
-
     messages = [
         {
             "role": "user",
@@ -267,116 +317,116 @@ def call_malformed_json_once(
     completion = get_client().chat.completions.create(
         model=model,
         temperature=temperature,
+        seed=SEED,
+        max_completion_tokens=MAX_OUTPUT_TOKENS,
         messages=messages,
     )
+    # response_format=None: free-form text, so nothing forces valid JSON.
+    return record_call(trace, attempt, "forced_bad_json", model, temperature, messages, None, completion)
 
-    raw = completion.choices[0].message.content or ""
-    total_tokens, prompt_tokens, completion_tokens = usage_counts(completion)
-    trace.append(
-        ModelCall(
-            attempt=attempt,
-            step="forced_bad_json",
-            model=model,
-            temperature=temperature,
-            messages=messages,
-            response_format=None,  # free-form text: no schema on this call
-            raw_output=raw,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-        )
-    )
-    return raw, total_tokens, prompt_tokens, completion_tokens
+
+def fallback_model_for(model: str) -> str:
+    """A different model to try once if the requested one fails twice."""
+    return "gpt-4o" if model == "gpt-4o-mini" else "gpt-4o-mini"
+
+
+# Returned only when every attempt failed: clearly low-confidence, never a made-up answer.
+SAFE_ANSWER = Answer(
+    answer="I couldn't produce a reliable answer to this question. Please rephrase it or try again.",
+    confidence=0.0,
+    sources_needed=True,
+)
+
+STEP_MESSAGES = {
+    "structured_output": "Structured output matched the Answer schema.",
+    "retry": "Retry with structured output matched the Answer schema.",
+    "fallback_model": "Fallback model's structured output matched the Answer schema.",
+    "forced_bad_json": "Unexpectedly passed validation.",
+}
 
 
 @app.post("/ask")
 def ask(body: AskRequest) -> AskResponse:
     model = body.model or DEFAULT_MODEL
-    last_error: str | None = None
     attempts: list[AttemptResult] = []
-    total_tokens_used = 0
-    total_prompt_tokens = 0
-    total_completion_tokens = 0
     trace: list[ModelCall] = []
     start = time.perf_counter()
 
-    for attempt in range(2):
+    # Guardrail plan: first attempt, one retry on the same model, then one try on a
+    # different model. OpenAI API errors (bad key, retired model) are not retried:
+    # they go straight to openai_error_handler so the caller sees the real reason.
+    first_step = "forced_bad_json" if body.force_bad else "structured_output"
+    plan = [(first_step, model), ("retry", model), ("fallback_model", fallback_model_for(model))]
+
+    answer: Answer | None = None
+    answered_by = model
+    fallback: str | None = None
+
+    for number, (step, step_model) in enumerate(plan, start=1):
         try:
-            if body.force_bad and attempt == 0:
-                raw, tokens_used, prompt_tokens, completion_tokens = call_malformed_json_once(
-                    body.question, model, body.temperature, trace, attempt + 1
-                )
-                total_tokens_used += tokens_used
-                total_prompt_tokens += prompt_tokens
-                total_completion_tokens += completion_tokens
-
-                try:
-                    answer = Answer.model_validate_json(raw)
-                except ValidationError as exc:
-                    last_error = str(exc)
-                    attempts.append(
-                        AttemptResult(
-                            attempt=attempt + 1,
-                            step="forced_bad_json",
-                            ok=False,
-                            message="Validation failed, so the endpoint retries with structured output.",
-                            raw_output=raw,
-                            validation_error=str(exc),
-                        )
-                    )
-                    continue
-
-                attempts.append(
-                    AttemptResult(
-                        attempt=attempt + 1,
-                        step="forced_bad_json",
-                        ok=True,
-                        message="Unexpectedly passed validation.",
-                        raw_output=raw,
-                    )
-                )
+            if step == "forced_bad_json":
+                raw = call_malformed_json_once(body.question, step_model, body.temperature, trace, number)
+                candidate = Answer.model_validate_json(raw)  # expected to fail: that's the demo
             else:
-                answer, tokens_used, prompt_tokens, completion_tokens = call_structured_model(
-                    body.question, model, body.temperature, trace, attempt + 1
+                candidate = call_structured_model(
+                    body.question, step_model, body.temperature, trace, number, step
                 )
-                total_tokens_used += tokens_used
-                total_prompt_tokens += prompt_tokens
-                total_completion_tokens += completion_tokens
-                attempts.append(
-                    AttemptResult(
-                        attempt=attempt + 1,
-                        step="structured_output",
-                        ok=True,
-                        message="Structured output matched the Answer schema.",
-                    )
-                )
-
-            latency_ms = int((time.perf_counter() - start) * 1000)
-            cost_usd = compute_cost_usd(
-                model, total_prompt_tokens, total_completion_tokens
-            )
-            return AskResponse(
-                answer=answer,
-                tokens_used=total_tokens_used,
-                model=model,
-                temperature=body.temperature,
-                latency_ms=latency_ms,
-                cost_usd=round(cost_usd, 6),
-                attempts=attempts,
-                trace=trace if body.include_trace else None,
-            )
         except (ValidationError, ValueError) as exc:
-            last_error = str(exc)
             attempts.append(
                 AttemptResult(
-                    attempt=attempt + 1,
-                    step="structured_output",
+                    attempt=number,
+                    step=step,
                     ok=False,
-                    message="Structured output failed validation.",
+                    message="Failed validation or the token budget, so the endpoint tries the next step.",
+                    raw_output=trace[-1].raw_output if trace else None,
                     validation_error=str(exc),
                 )
             )
+            continue
 
-    raise HTTPException(
-        status_code=502,
-        detail=f"Model response failed schema validation after retry: {last_error}",
+        attempts.append(
+            AttemptResult(attempt=number, step=step, ok=True, message=STEP_MESSAGES[step])
+        )
+        answer, answered_by = candidate, step_model
+        if step == "fallback_model":
+            fallback = f"model:{step_model}"
+        break
+
+    if answer is None:
+        # Safe fallback: a clearly flagged non-answer instead of an error or a guess.
+        answer, fallback = SAFE_ANSWER, "safe_answer"
+        attempts.append(
+            AttemptResult(
+                attempt=len(plan) + 1,
+                step="safe_answer",
+                ok=True,
+                message="Every model attempt failed, so the endpoint returned a safe low-confidence answer.",
+            )
+        )
+
+    # Totals come from the trace, so failed and fallback calls are counted too,
+    # each at its own model's price.
+    prompt_tokens = sum(call.prompt_tokens for call in trace)
+    completion_tokens = sum(call.completion_tokens for call in trace)
+    cost_usd = sum(
+        compute_cost_usd(call.model, call.prompt_tokens, call.completion_tokens) for call in trace
+    )
+
+    return AskResponse(
+        answer=answer,
+        tokens_used=prompt_tokens + completion_tokens,
+        model=answered_by,
+        temperature=body.temperature,
+        seed=SEED,
+        latency_ms=int((time.perf_counter() - start) * 1000),
+        cost_usd=round(cost_usd, 6),
+        budget=TokenBudget(
+            max_question_chars=MAX_QUESTION_CHARS,
+            max_output_tokens_per_call=MAX_OUTPUT_TOKENS,
+            output_tokens_used=completion_tokens,
+            calls=len(trace),
+        ),
+        fallback=fallback,
+        attempts=attempts,
+        trace=trace if body.include_trace else None,
     )

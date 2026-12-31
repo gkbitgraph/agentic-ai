@@ -95,7 +95,8 @@ def render_trace(data: dict | str) -> None:
         for call in calls:
             st.markdown(
                 f"**Call {call['attempt']}: {call['step']}**: `{call['model']}`, "
-                f"temperature {call['temperature']}"
+                f"temperature {call['temperature']}, seed {call.get('seed', '-')}, "
+                f"max {call.get('max_output_tokens', '-')} output tokens"
             )
             for message in call["messages"]:
                 st.markdown(f"*{ROLE_LABELS.get(message['role'], message['role'])}*")
@@ -128,6 +129,12 @@ def render_response_summary(data: dict | str) -> None:
         st.error(str(data))
         return
 
+    fallback = data.get("fallback")
+    if fallback == "safe_answer":
+        st.warning("Every model attempt failed, so the API returned a safe low-confidence answer.")
+    elif fallback:
+        st.warning(f"The requested model failed twice; answered by fallback **{fallback.removeprefix('model:')}**.")
+
     answer = data.get("answer")
     if isinstance(answer, dict):
         st.markdown("### Answer")
@@ -147,6 +154,16 @@ def render_response_summary(data: dict | str) -> None:
     cost = data.get("cost_usd")
     cost_text = f"${cost:.6f}" if isinstance(cost, (int, float)) else "-"
     metric_cols[3].metric("Cost", cost_text)
+
+    budget = data.get("budget")
+    if isinstance(budget, dict):
+        calls = budget.get("calls", 0)
+        st.caption(
+            f"Token budget: used {budget.get('output_tokens_used')} output tokens over "
+            f"{calls} call{'s' if calls != 1 else ''} (max {budget.get('max_output_tokens_per_call')} "
+            f"per call) · question limit {budget.get('max_question_chars')} characters · "
+            f"seed {data.get('seed', '-')}"
+        )
 
 
 st.set_page_config(page_title="/ask Demo", layout="wide")
@@ -169,6 +186,7 @@ with left:
             "Question",
             "What is Retrieval-Augmented Generation in one sentence?",
             height=100,
+            max_chars=1000,  # matches the API's MAX_QUESTION_CHARS
         )
         model = st.selectbox("Model", MODELS, index=0)
         temperature = st.slider(
