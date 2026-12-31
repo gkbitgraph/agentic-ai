@@ -60,6 +60,15 @@ def render_attempts(data: dict | str) -> None:
     if not isinstance(data, dict):
         return
 
+    retries = data.get("network_retries") or []
+    if retries:
+        st.markdown("### Network retries")
+        for r in retries:
+            st.caption(
+                f"{r.get('step')} on {r.get('model')}: {r.get('error_type')} → "
+                f"retry {r.get('retry')} after {r.get('wait_s')} s backoff"
+            )
+
     attempts = data.get("attempts", [])
     if not attempts:
         return
@@ -161,6 +170,9 @@ def render_response_summary(data: dict | str) -> None:
             f"per call) · question limit {budget.get('max_question_chars')} characters · "
             f"seed {data.get('seed', '-')}"
         )
+    retries = data.get("network_retries") or []
+    if retries:
+        st.info(f"OpenAI had {len(retries)} transient error(s); recovered with retry and backoff.")
 
 
 st.set_page_config(page_title="/ask Demo", layout="wide")

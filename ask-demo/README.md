@@ -14,6 +14,7 @@ A typed FastAPI endpoint that accepts a question and returns:
 - `cost_usd`: an estimated request cost, every call priced at its own model's rate
 - `budget`: the token limits and how much of them was used
 - `fallback`: `null`, `model:<name>` or `safe_answer`
+- `network_retries`: transient OpenAI errors (timeout, connection, 429, 5xx) that were retried, with the backoff wait
 - `attempts`: validation and retry details for the guardrail demo
 - `trace` (with `include_trace: true`): exactly what went into the model and what came out
 
@@ -30,7 +31,7 @@ All references are in [`main.py`](main.py) unless noted.
 | **Prompting techniques** for deterministic output | ① System prompt with role and rules (`SYSTEM_PROMPT`); ② few-shot examples inside it (CDN, Bitcoin); ③ structured output with field descriptions (`Answer`, `response_format=Answer`); plus low `temperature` (default 0.2) and a fixed `SEED` |
 | **Guardrails: typed request validation** | `AskRequest`: empty or over-long question, unknown model, or temperature outside 0–2 is rejected with 422 before any tokens are spent |
 | **Guardrails: output checks** | Pydantic validates every reply against `Answer` (non-empty answer, confidence 0–1, boolean `sources_needed`); a reply cut off at the token budget counts as a failure (`call_structured_model`) |
-| **Guardrails: safe fallbacks** | `ask()` plan: first attempt → retry on the same model → `fallback_model_for()` → `SAFE_ANSWER` (confidence 0, `sources_needed: true`). OpenAI API errors are not retried; `openai_error_handler` returns the real reason as JSON |
+| **Guardrails: safe fallbacks** | `ask()` plan: first attempt → retry on the same model → `fallback_model_for()` → `SAFE_ANSWER` (confidence 0, `sources_needed: true`). Transient OpenAI errors (timeout, connection, 429, 5xx) are retried up to 3 times by `call_with_backoff` with exponential backoff and jitter, honouring `Retry-After`; each call has a 20 s timeout and the whole request a 60 s deadline (504 if exceeded). Permanent errors (bad key, unknown model, exhausted quota) are not retried; `openai_error_handler` returns the real reason as JSON |
 | **Cost: token budgeting** | `MAX_QUESTION_CHARS` (input) and `MAX_OUTPUT_TOKENS` (`max_completion_tokens` on every call); usage returned in `budget` |
 | **Cost: model selection** | `ModelName`, `MODEL_PRICES_PER_1K`, model dropdown on the page; `cost_usd` per request |
 | **Cost: optimisation** | Cheapest capable model as default (`gpt-4o-mini`); short structured answers; retries and fallbacks only on failure, and their cost is shown, not hidden |

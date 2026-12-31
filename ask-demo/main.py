@@ -4,8 +4,10 @@ Run:
   uvicorn main:app --host 127.0.0.1 --port 8000 --reload
 """
 
+import random
 import re
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -35,6 +37,15 @@ SEED = 42
 # answers are capped per call. Typical answers use about 80-120 output tokens.
 MAX_QUESTION_CHARS = 1000
 MAX_OUTPUT_TOKENS = 300
+
+# Network resilience. Each OpenAI call gets CALL_TIMEOUT_S; temporary failures (timeouts,
+# connection errors, 5xx, rate limits) are retried with exponential backoff and jitter;
+# the whole request, including retries and fallbacks, must finish within REQUEST_DEADLINE_S.
+CALL_TIMEOUT_S = 20.0
+MAX_NETWORK_RETRIES = 3
+BACKOFF_BASE_S = 0.5  # waits roughly 0.5s, 1s, 2s ... (with jitter)
+BACKOFF_MAX_S = 8.0
+REQUEST_DEADLINE_S = 60.0
 
 MODEL_PRICES_PER_1K: dict[str, tuple[float, float]] = {
     "gpt-4o": (0.0025, 0.01),
@@ -116,6 +127,16 @@ class AttemptResult(BaseModel):
     validation_error: str | None = None
 
 
+class RetryEvent(BaseModel):
+    """One network-level retry: a temporary OpenAI failure, then a wait, then a retry."""
+
+    step: str
+    model: str
+    retry: int  # 1 = first retry
+    error_type: str  # e.g. APITimeoutError, RateLimitError, InternalServerError
+    wait_s: float
+
+
 class TokenBudget(BaseModel):
     """The limits applied to this request and how much of them was used."""
 
@@ -135,6 +156,7 @@ class AskResponse(BaseModel):
     cost_usd: float  # all calls, each priced at its own model's rate
     budget: TokenBudget
     fallback: str | None = None  # None, "model:<name>" or "safe_answer"
+    network_retries: list[RetryEvent] = []
     attempts: list[AttemptResult]
     trace: list[ModelCall] | None = None
 
@@ -191,8 +213,99 @@ def health() -> dict[str, str]:
 def get_client() -> OpenAI:
     global _client
     if _client is None:
-        _client = OpenAI()
+        # max_retries=0: the library's own hidden retries are off, so every retry
+        # happens in call_with_backoff() below, where it is visible and recorded.
+        _client = OpenAI(max_retries=0)
     return _client
+
+
+# --------------------------------------------------------------------------- #
+# Timeout, retry with backoff, and a request deadline
+# --------------------------------------------------------------------------- #
+
+_sleep = time.sleep  # indirection so tests can skip real waiting
+
+
+class DeadlineExceeded(Exception):
+    """The whole /ask request ran out of time (REQUEST_DEADLINE_S)."""
+
+
+@dataclass
+class Deadline:
+    seconds: float
+    started: float = field(default_factory=time.monotonic)
+
+    def remaining(self) -> float:
+        return self.seconds - (time.monotonic() - self.started)
+
+
+@dataclass
+class CallContext:
+    """Per-request state shared by every model call."""
+
+    deadline: Deadline
+    trace: list[ModelCall] = field(default_factory=list)
+    retries: list[RetryEvent] = field(default_factory=list)
+
+
+def is_transient(exc: Exception) -> bool:
+    """True for failures that may succeed if we wait and try again."""
+    if isinstance(exc, openai.RateLimitError):
+        # 429 has two meanings: "slow down" (retry) or "out of credit" (retrying won't help).
+        return getattr(exc, "code", None) != "insufficient_quota"
+    return isinstance(
+        exc, (openai.APITimeoutError, openai.APIConnectionError, openai.InternalServerError)
+    )
+
+
+def backoff_delay(retry: int, exc: Exception) -> float:
+    """Seconds to wait before retry number `retry` (0-based)."""
+    response = getattr(exc, "response", None)
+    retry_after = response.headers.get("retry-after") if response is not None else None
+    if retry_after:
+        try:  # the server told us how long to wait: respect it (capped)
+            return min(float(retry_after), BACKOFF_MAX_S)
+        except ValueError:
+            pass
+    # Exponential backoff with jitter: 0.5s, 1s, 2s ... capped, each scaled by 50-100%
+    # so many clients retrying at once don't all hit the API at the same moment.
+    return min(BACKOFF_MAX_S, BACKOFF_BASE_S * 2**retry) * random.uniform(0.5, 1.0)
+
+
+def call_with_backoff(fn, ctx: CallContext, step: str, model: str):
+    """Run fn(timeout) with a per-call timeout, retrying temporary failures with backoff.
+
+    Permanent errors (bad key, retired model, bad request, no quota) are raised at once.
+    """
+    for retry in range(MAX_NETWORK_RETRIES + 1):
+        remaining = ctx.deadline.remaining()
+        if remaining <= 0:
+            raise DeadlineExceeded()
+        try:
+            return fn(min(CALL_TIMEOUT_S, remaining))
+        except openai.OpenAIError as exc:
+            if not is_transient(exc) or retry == MAX_NETWORK_RETRIES:
+                raise
+            wait = backoff_delay(retry, exc)
+            if wait >= ctx.deadline.remaining():
+                raise DeadlineExceeded() from exc
+            ctx.retries.append(
+                RetryEvent(step=step, model=model, retry=retry + 1,
+                           error_type=type(exc).__name__, wait_s=round(wait, 2))
+            )
+            _sleep(wait)
+
+
+@app.exception_handler(DeadlineExceeded)
+def deadline_handler(request: Request, exc: DeadlineExceeded) -> JSONResponse:
+    return JSONResponse(
+        status_code=504,
+        content={
+            "detail": f"The request didn't finish within {REQUEST_DEADLINE_S:.0f} seconds, "
+            "including retries. OpenAI may be slow or unavailable; try again shortly.",
+            "error_type": "DeadlineExceeded",
+        },
+    )
 
 
 def compute_cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> float:
@@ -267,15 +380,16 @@ def record_call(
 
 
 def call_structured_model(
-    question: str, model: str, temperature: float, trace: list[ModelCall], attempt: int, step: str
+    question: str, model: str, temperature: float, ctx: CallContext, attempt: int, step: str
 ) -> Answer:
     """Normal path: system prompt + question, structured output, capped and seeded."""
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": question},
     ]
-    try:
-        completion = get_client().chat.completions.parse(
+
+    def send(timeout: float):
+        return get_client().with_options(timeout=timeout).chat.completions.parse(
             model=model,
             temperature=temperature,
             seed=SEED,
@@ -283,16 +397,19 @@ def call_structured_model(
             messages=messages,
             response_format=Answer,
         )
+
+    try:
+        completion = call_with_backoff(send, ctx, step, model)
     except openai.LengthFinishReasonError as exc:
         # The answer hit the output budget mid-JSON. Keep the cut-off output in the
         # trace (its tokens were still paid for), then treat it as a failed attempt.
-        record_call(trace, attempt, step, model, temperature, messages,
+        record_call(ctx.trace, attempt, step, model, temperature, messages,
                     response_format_for(Answer), exc.completion)
         raise ValueError(
             f"Answer was cut off at the {MAX_OUTPUT_TOKENS}-token output budget"
         ) from exc
 
-    record_call(trace, attempt, step, model, temperature, messages,
+    record_call(ctx.trace, attempt, step, model, temperature, messages,
                 response_format_for(Answer), completion)
     parsed = completion.choices[0].message.parsed
     if parsed is None:
@@ -301,7 +418,7 @@ def call_structured_model(
 
 
 def call_malformed_json_once(
-    question: str, model: str, temperature: float, trace: list[ModelCall], attempt: int
+    question: str, model: str, temperature: float, ctx: CallContext, attempt: int
 ) -> str:
     """Demo-only path: force one malformed response so students can see retry."""
     messages = [
@@ -314,15 +431,18 @@ def call_malformed_json_once(
             ),
         }
     ]
-    completion = get_client().chat.completions.create(
-        model=model,
-        temperature=temperature,
-        seed=SEED,
-        max_completion_tokens=MAX_OUTPUT_TOKENS,
-        messages=messages,
-    )
+    def send(timeout: float):
+        return get_client().with_options(timeout=timeout).chat.completions.create(
+            model=model,
+            temperature=temperature,
+            seed=SEED,
+            max_completion_tokens=MAX_OUTPUT_TOKENS,
+            messages=messages,
+        )
+
+    completion = call_with_backoff(send, ctx, "forced_bad_json", model)
     # response_format=None: free-form text, so nothing forces valid JSON.
-    return record_call(trace, attempt, "forced_bad_json", model, temperature, messages, None, completion)
+    return record_call(ctx.trace, attempt, "forced_bad_json", model, temperature, messages, None, completion)
 
 
 def fallback_model_for(model: str) -> str:
@@ -349,12 +469,16 @@ STEP_MESSAGES = {
 def ask(body: AskRequest) -> AskResponse:
     model = body.model or DEFAULT_MODEL
     attempts: list[AttemptResult] = []
-    trace: list[ModelCall] = []
+    ctx = CallContext(deadline=Deadline(REQUEST_DEADLINE_S))
+    trace = ctx.trace
     start = time.perf_counter()
 
-    # Guardrail plan: first attempt, one retry on the same model, then one try on a
-    # different model. OpenAI API errors (bad key, retired model) are not retried:
-    # they go straight to openai_error_handler so the caller sees the real reason.
+    # Two layers of resilience:
+    # - Network: each call has a timeout, and temporary failures are retried with
+    #   backoff inside call_with_backoff(), all within the request deadline.
+    # - Output: this plan. First attempt, one retry on the same model, then one try
+    #   on a different model. Permanent API errors (bad key, retired model) are not
+    #   retried: they go straight to openai_error_handler with the real reason.
     first_step = "forced_bad_json" if body.force_bad else "structured_output"
     plan = [(first_step, model), ("retry", model), ("fallback_model", fallback_model_for(model))]
 
@@ -365,11 +489,11 @@ def ask(body: AskRequest) -> AskResponse:
     for number, (step, step_model) in enumerate(plan, start=1):
         try:
             if step == "forced_bad_json":
-                raw = call_malformed_json_once(body.question, step_model, body.temperature, trace, number)
+                raw = call_malformed_json_once(body.question, step_model, body.temperature, ctx, number)
                 candidate = Answer.model_validate_json(raw)  # expected to fail: that's the demo
             else:
                 candidate = call_structured_model(
-                    body.question, step_model, body.temperature, trace, number, step
+                    body.question, step_model, body.temperature, ctx, number, step
                 )
         except (ValidationError, ValueError) as exc:
             attempts.append(
@@ -427,6 +551,7 @@ def ask(body: AskRequest) -> AskResponse:
             calls=len(trace),
         ),
         fallback=fallback,
+        network_retries=ctx.retries,
         attempts=attempts,
         trace=trace if body.include_trace else None,
     )
