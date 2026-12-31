@@ -301,7 +301,7 @@ def deadline_handler(request: Request, exc: DeadlineExceeded) -> JSONResponse:
     return JSONResponse(
         status_code=504,
         content={
-            "detail": f"The request didn't finish within {REQUEST_DEADLINE_S:.0f} seconds, "
+            "detail": f"The request didn't finish within {REQUEST_DEADLINE_S:g} seconds, "
             "including retries. OpenAI may be slow or unavailable; try again shortly.",
             "error_type": "DeadlineExceeded",
         },
