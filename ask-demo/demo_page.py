@@ -13,11 +13,11 @@ import streamlit as st
 MODELS = ["gpt-4o-mini", "gpt-4o", "gpt-5.4-mini", "o3-mini"]  # o3-mini is retired: kept to demo the error
 
 
-def build_payload(question: str, model: str, temperature: float, force_bad: bool) -> dict:
+def build_payload(question: str, model: str, force_bad: bool) -> dict:
+    # No temperature: the API uses its default (DEFAULT_TEMPERATURE in main.py).
     return {
         "question": question,
         "model": model,
-        "temperature": temperature,
         "force_bad": force_bad,
     }
 
@@ -145,10 +145,7 @@ def render_response_summary(data: dict | str) -> None:
         )
 
     metric_cols = st.columns(4)
-    model_label = str(data.get("model", "-"))
-    if data.get("temperature") is not None:
-        model_label += f" @ {data['temperature']}"
-    metric_cols[0].metric("Model", model_label)
+    metric_cols[0].metric("Model", str(data.get("model", "-")))
     metric_cols[1].metric("Tokens", str(data.get("tokens_used", "-")))
     metric_cols[2].metric("Latency", f"{data.get('latency_ms', '-')} ms")
     cost = data.get("cost_usd")
@@ -189,21 +186,13 @@ with left:
             max_chars=1000,  # matches the API's MAX_QUESTION_CHARS
         )
         model = st.selectbox("Model", MODELS, index=0)
-        temperature = st.slider(
-            "Temperature",
-            min_value=0.0,
-            max_value=1.0,
-            value=0.2,
-            step=0.1,
-            help="Low = consistent, to-the-point answers. High = more varied wording.",
-        )
         force_bad = st.checkbox(
             "Force a bad first response to demo validation + retry",
             value=False,
         )
         submitted = st.form_submit_button("Ask", type="primary")
 
-    payload = build_payload(question, model, temperature, force_bad)
+    payload = build_payload(question, model, force_bad)
 
     with st.expander("Request (equivalent curl)"):
         st.code(render_curl(base_url, payload), language="bash")
