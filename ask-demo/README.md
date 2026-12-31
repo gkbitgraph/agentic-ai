@@ -181,6 +181,14 @@ the `force_bad` retry. It uses your `OPENAI_API_KEY` and spends a few cents:
 python smoke_test.py --live
 ```
 
+`simulate_failures.py` tests the timeout, retry and backoff harness. It swaps in a fake
+OpenAI client that raises timeouts, connection drops, 429s, 5xx errors and a 404, and
+checks the retries, status codes and the 60-second deadline. It makes no real calls:
+
+```bash
+OPENAI_API_KEY=sk-fake python simulate_failures.py
+```
+
 ## File Map
 
 ```text
@@ -189,6 +197,7 @@ week-1v2/
 ├── main.py                         # Final API used by students
 ├── demo_page.py                    # Streamlit UI for the final API
 ├── smoke_test.py                   # Checks all stages + main (add --live for real calls)
+├── simulate_failures.py            # Fake OpenAI failures to test timeout, retry and backoff
 ├── requirements.txt
 ├── .env.example
 ├── .gitignore
