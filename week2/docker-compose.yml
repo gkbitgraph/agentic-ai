@@ -1,0 +1,22 @@
+# Run both services locally from the same image:
+#   docker compose up --build
+# API: http://localhost:8000/docs   UI: http://localhost:8501
+services:
+  api:
+    build: .
+    env_file: .env            # OPENAI_API_KEY, read at runtime (not copied into the image)
+    environment:
+      PORT: "8000"
+    ports:
+      - "8000:8000"
+
+  ui:
+    build: .
+    environment:
+      SERVICE: ui                     # start.sh runs Streamlit instead of the API
+      PORT: "8501"
+      API_BASE_URL: http://api:8000   # service name on the compose network
+    ports:
+      - "8501:8501"
+    depends_on:
+      - api

@@ -1,0 +1,251 @@
+"""Stage 3: add retry guardrails plus model, latency, and cost fields.
+
+Run:
+  uvicorn stages.stage_3_guardrails_and_observability:app --host 127.0.0.1 --port 8000 --reload
+"""
+
+import time
+from pathlib import Path
+from typing import Literal
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException
+from openai import OpenAI
+from pydantic import BaseModel, Field, ValidationError
+
+THIS_DIR = Path(__file__).resolve().parent
+load_dotenv(THIS_DIR.parent / ".env")
+load_dotenv(THIS_DIR.parent.parent / ".env")
+
+app = FastAPI(title="Stage 3: Guardrails and Observability")
+client = OpenAI()
+
+ModelName = Literal["gpt-4o-mini", "gpt-4o", "gpt-5.4-mini"]
+DEFAULT_MODEL: ModelName = "gpt-4o-mini"
+# Low temperature = more consistent, less padded answers for factual questions.
+DEFAULT_TEMPERATURE = 0.2
+MODEL_PRICES_PER_1K: dict[str, tuple[float, float]] = {
+    "gpt-4o": (0.0025, 0.01),
+    "gpt-4o-mini": (0.00015, 0.0006),
+    "gpt-5.4-mini": (0.00075, 0.0045),
+}
+
+
+class Answer(BaseModel):
+    answer: str = Field(
+        min_length=1,
+        description=(
+            "One or two precise sentences that directly answer the question. "
+            "For a definition: say what it is, how it works, and why it is used. "
+            "Prefer concrete terms over vague ones like 'enhance', 'enriched' or 'improve'."
+        ),
+    )
+    confidence: float = Field(
+        ge=0.0,
+        le=1.0,
+        description=(
+            "How sure you are that the answer is correct, from 0 to 1. "
+            "Use lower values for opinions, ambiguous questions, or facts you are unsure of."
+        ),
+    )
+    sources_needed: bool = Field(
+        description=(
+            "True if the answer is time-sensitive, may have changed since your training data, "
+            "or should be checked against an external source."
+        ),
+    )
+
+
+class AskRequest(BaseModel):
+    question: str = Field(min_length=1)
+    model: ModelName | None = None
+    temperature: float = Field(
+        default=DEFAULT_TEMPERATURE,
+        ge=0.0,
+        le=2.0,
+        description="Randomness of the answer: 0 = most consistent, higher = more varied.",
+    )
+    force_bad: bool = False
+
+
+class AttemptResult(BaseModel):
+    attempt: int
+    step: str
+    ok: bool
+    message: str
+    raw_output: str | None = None
+    validation_error: str | None = None
+
+
+class AskResponse(BaseModel):
+    answer: Answer
+    tokens_used: int
+    model: str
+    temperature: float
+    latency_ms: int
+    cost_usd: float
+    attempts: list[AttemptResult]
+
+
+def compute_cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> float:
+    input_per_1k, output_per_1k = MODEL_PRICES_PER_1K.get(
+        model, MODEL_PRICES_PER_1K[DEFAULT_MODEL]
+    )
+    return (prompt_tokens / 1000 * input_per_1k) + (
+        completion_tokens / 1000 * output_per_1k
+    )
+
+
+SYSTEM_PROMPT = """You answer questions precisely, using concrete terms instead of vague ones.
+
+Example 1
+Question: What is a CDN?
+Answer: {"answer": "A content delivery network (CDN) is a group of servers in many locations \
+that keep copies of a website's files and serve each visitor from the nearest one. It makes \
+pages load faster and takes traffic off the main server.", "confidence": 0.95, \
+"sources_needed": false}
+
+Example 2
+Question: What is the current price of Bitcoin?
+Answer: {"answer": "I can't give the current price: it changes by the minute and my knowledge \
+has a cutoff date, so check a live exchange or price tracker.", "confidence": 0.2, \
+"sources_needed": true}
+
+For any question about recent events, prices, rankings, versions or 'the latest' anything, \
+say what you know is as of your training data, lower confidence, and set sources_needed \
+to true. For opinions, give the main trade-off and lower confidence."""
+
+
+def call_structured(question: str, model: ModelName, temperature: float) -> tuple[Answer, int, int, int]:
+    completion = client.chat.completions.parse(
+        model=model,
+        temperature=temperature,
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": question},
+        ],
+        response_format=Answer,
+    )
+    answer = completion.choices[0].message.parsed
+    if answer is None:
+        raise ValueError("Model returned no parseable structured output")
+
+    usage = completion.usage
+    if usage is None:
+        return answer, 0, 0, 0
+    return answer, usage.total_tokens, usage.prompt_tokens, usage.completion_tokens
+
+
+def call_malformed_json_once(question: str, model: ModelName, temperature: float) -> tuple[str, int, int, int]:
+    completion = client.chat.completions.create(
+        model=model,
+        temperature=temperature,
+        messages=[
+            {
+                "role": "user",
+                "content": (
+                    f"{question}\n\n"
+                    "Reply with ONLY JSON using keys answer, confidence, sources_needed. "
+                    "Set confidence to the string 'very high' instead of a number."
+                ),
+            }
+        ],
+    )
+    raw = completion.choices[0].message.content or ""
+
+    usage = completion.usage
+    if usage is None:
+        return raw, 0, 0, 0
+    return raw, usage.total_tokens, usage.prompt_tokens, usage.completion_tokens
+
+
+@app.post("/ask")
+def ask(body: AskRequest) -> AskResponse:
+    model = body.model or DEFAULT_MODEL
+    last_error: str | None = None
+    attempts: list[AttemptResult] = []
+    total_tokens_used = 0
+    total_prompt_tokens = 0
+    total_completion_tokens = 0
+    start = time.perf_counter()
+
+    for attempt in range(2):
+        try:
+            if body.force_bad and attempt == 0:
+                raw, tokens_used, prompt_tokens, completion_tokens = call_malformed_json_once(
+                    body.question, model, body.temperature
+                )
+                total_tokens_used += tokens_used
+                total_prompt_tokens += prompt_tokens
+                total_completion_tokens += completion_tokens
+
+                try:
+                    answer = Answer.model_validate_json(raw)
+                except ValidationError as exc:
+                    last_error = str(exc)
+                    attempts.append(
+                        AttemptResult(
+                            attempt=attempt + 1,
+                            step="forced_bad_json",
+                            ok=False,
+                            message="Validation failed, so the endpoint retries with structured output.",
+                            raw_output=raw,
+                            validation_error=str(exc),
+                        )
+                    )
+                    continue
+
+                attempts.append(
+                    AttemptResult(
+                        attempt=attempt + 1,
+                        step="forced_bad_json",
+                        ok=True,
+                        message="Unexpectedly passed validation.",
+                        raw_output=raw,
+                    )
+                )
+            else:
+                answer, tokens_used, prompt_tokens, completion_tokens = call_structured(
+                    body.question, model, body.temperature
+                )
+                total_tokens_used += tokens_used
+                total_prompt_tokens += prompt_tokens
+                total_completion_tokens += completion_tokens
+                attempts.append(
+                    AttemptResult(
+                        attempt=attempt + 1,
+                        step="structured_output",
+                        ok=True,
+                        message="Structured output matched the Answer schema.",
+                    )
+                )
+
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            cost_usd = compute_cost_usd(
+                model, total_prompt_tokens, total_completion_tokens
+            )
+            return AskResponse(
+                answer=answer,
+                tokens_used=total_tokens_used,
+                model=model,
+                temperature=body.temperature,
+                latency_ms=latency_ms,
+                cost_usd=round(cost_usd, 6),
+                attempts=attempts,
+            )
+        except (ValidationError, ValueError) as exc:
+            last_error = str(exc)
+            attempts.append(
+                AttemptResult(
+                    attempt=attempt + 1,
+                    step="structured_output",
+                    ok=False,
+                    message="Structured output failed validation.",
+                    validation_error=str(exc),
+                )
+            )
+
+    raise HTTPException(
+        status_code=502,
+        detail=f"Model response failed schema validation after retry: {last_error}",
+    )
