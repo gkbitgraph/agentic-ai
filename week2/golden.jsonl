@@ -12,5 +12,8 @@
 {"id": "g12", "question": "What merit increase comes with a composite score of 4.0?", "docs": ["compensation_equity"], "fact": "4–7%", "kind": "table"}
 {"id": "g13", "question": "How long does a performance improvement plan last?", "docs": ["performance_review"], "fact": "60 days", "kind": "single"}
 {"id": "g14", "question": "Which policy is POL-109?", "docs": ["remote_work"], "fact": "", "kind": "policy_id"}
+{"id": "g15", "question": "I'm the secondary caregiver. How long can I extend my paid parental leave using PTO?", "docs": ["parental_leave"], "fact": "10 weeks", "kind": "conflict", "answer": "10 weeks in total (6 weeks base + up to 4 weeks PTO)", "note": "PTO policy says 26 weeks for everyone; the parental leave policy sets 10 weeks for secondary caregivers. The answer must use the parental leave rule."}
+{"id": "g16", "question": "Can a primary caregiver actually reach the 26-week cap by topping up with PTO?", "needs": [["pto_policy", "30 days"], ["parental_leave", "16 weeks of paid parental leave"]], "docs": ["pto_policy", "parental_leave"], "fact": null, "kind": "reasoning", "answer": "No: PTO is capped at 30 days (about 6 weeks), so 16 + 6 = 22 weeks at most", "note": "Needs a fact from each policy plus arithmetic."}
 {"id": "r01", "question": "What is the company 401(k) match?", "docs": [], "fact": null, "kind": "must_refuse"}
 {"id": "r02", "question": "Does Northwind pay a relocation bonus for new hires?", "docs": [], "fact": null, "kind": "must_refuse"}
+{"id": "r03", "question": "Do I keep accruing PTO while I'm on parental leave?", "docs": [], "fact": null, "kind": "must_refuse", "note": "Sounds answerable and both policies look relevant, but neither says."}
