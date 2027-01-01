@@ -1,3 +1,10 @@
+---
+id: POL-109
+title: Remote and Hybrid Work Policy
+category: workplace
+owner: People Ops
+effective: 2026-01-01
+---
 # Remote and Hybrid Work Policy
 
 ## Overview

@@ -1,3 +1,10 @@
+---
+id: POL-103
+title: Expense Reimbursement Policy
+category: pay
+owner: Finance
+effective: 2026-01-01
+---
 # Expense Reimbursement Policy
 
 ## Overview

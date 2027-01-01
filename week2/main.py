@@ -1,9 +1,13 @@
-"""Week 1 v2 demo API: one compact `/ask` endpoint for the intro class.
+"""Week 2 API: the Week 1 `/ask` endpoint, grounded in the Northwind Robotics policy corpus.
+
+Week 2 adds POST /ingest (chunk, embed, store in Postgres + pgvector) and GET /search
+(retrieval only, so retrieval can be tested before the model is wired in).
 
 Run:
   uvicorn main:app --host 127.0.0.1 --port 8000 --reload
 """
 
+import os
 import random
 import re
 import time
@@ -13,16 +17,19 @@ from typing import Literal
 
 from dotenv import load_dotenv
 import openai
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from openai import OpenAI
+import psycopg
 from pydantic import BaseModel, Field, ValidationError
+
+import rag
 
 THIS_DIR = Path(__file__).resolve().parent
 load_dotenv(THIS_DIR / ".env")
 load_dotenv(THIS_DIR.parent / ".env")
 
-app = FastAPI(title="Week 1 v2 /ask Demo")
+app = FastAPI(title="Week 2 grounded /ask")
 _client: OpenAI | None = None
 
 ModelName = Literal["gpt-4o-mini", "gpt-4o", "o3-mini", "gpt-5.4-mini"]
@@ -306,6 +313,162 @@ def deadline_handler(request: Request, exc: DeadlineExceeded) -> JSONResponse:
             "error_type": "DeadlineExceeded",
         },
     )
+
+
+# --------------------------------------------------------------------------- #
+# Retrieval: ingest the corpus, embed, store in Postgres + pgvector, search
+# --------------------------------------------------------------------------- #
+
+# The one decision to lock in early: switching embedding models means re-embedding everything.
+EMBED_MODEL = "text-embedding-3-small"
+EMBED_PRICE_PER_1K = 0.00002  # $0.02 per 1M tokens
+EMBED_BATCH = 100
+CORPUS_DIR = THIS_DIR / "corpus"
+MAX_INGEST_DOC_CHARS = 50_000
+MAX_SEARCH_K = 20
+
+_store: rag.VectorStore | None = None
+
+
+class DatabaseNotConfigured(Exception):
+    pass
+
+
+def get_store() -> rag.VectorStore:
+    global _store
+    if _store is None:
+        url = os.getenv("DATABASE_URL")
+        if not url:
+            raise DatabaseNotConfigured()
+        _store = rag.VectorStore(url)
+    return _store
+
+
+@app.exception_handler(DatabaseNotConfigured)
+def database_not_configured_handler(request: Request, exc: DatabaseNotConfigured) -> JSONResponse:
+    return JSONResponse(status_code=500, content={
+        "detail": "DATABASE_URL is not set on the API service.",
+        "error_type": "DatabaseNotConfigured"})
+
+
+@app.exception_handler(psycopg.Error)
+def database_error_handler(request: Request, exc: psycopg.Error) -> JSONResponse:
+    # Connection strings can appear in driver errors, so the message is not passed through.
+    return JSONResponse(status_code=503, content={
+        "detail": f"The vector database failed ({type(exc).__name__}). Check DATABASE_URL and "
+        "that the Neon project is running.",
+        "error_type": type(exc).__name__})
+
+
+def embed_texts(texts: list[str], ctx: CallContext) -> tuple[list[list[float]], int]:
+    """Embed in batches through the same timeout/retry harness as chat calls."""
+    vectors: list[list[float]] = []
+    tokens = 0
+    for start in range(0, len(texts), EMBED_BATCH):
+        batch = texts[start:start + EMBED_BATCH]
+
+        def send(timeout: float):
+            return get_client().with_options(timeout=timeout).embeddings.create(
+                model=EMBED_MODEL, input=batch)
+
+        result = call_with_backoff(send, ctx, "embed", EMBED_MODEL)
+        vectors.extend(d.embedding for d in result.data)
+        tokens += result.usage.total_tokens
+    return vectors, tokens
+
+
+class IngestDocument(BaseModel):
+    name: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_\-]+$",
+                      description="Document id, e.g. pto_policy")
+    text: str = Field(min_length=1, max_length=MAX_INGEST_DOC_CHARS, description="Markdown text")
+
+
+class IngestRequest(BaseModel):
+    strategy: rag.ChunkStrategy = "heading"
+    documents: list[IngestDocument] | None = Field(
+        default=None, max_length=50,
+        description="Documents to ingest. Leave out to ingest the bundled corpus/ folder.")
+    reset: bool = Field(default=True, description="Empty the store first. False replaces only "
+                        "the documents sent.")
+
+
+class IngestResponse(BaseModel):
+    strategy: str
+    documents: list[str]
+    chunks: int
+    embedding_model: str
+    embedding_tokens: int
+    cost_usd: float
+    latency_ms: int
+    network_retries: list[RetryEvent] = []
+
+
+@app.post("/ingest")
+def ingest(body: IngestRequest | None = None, x_ingest_token: str | None = Header(default=None)
+           ) -> IngestResponse:
+    # Optional guard for the public URL: if INGEST_TOKEN is set, callers must send it.
+    expected = os.getenv("INGEST_TOKEN")
+    if expected and x_ingest_token != expected:
+        raise HTTPException(status_code=401, detail="Missing or wrong X-Ingest-Token header.")
+    body = body or IngestRequest()
+    started = time.perf_counter()
+    docs = ({d.name: d.text for d in body.documents} if body.documents
+            else rag.load_corpus(CORPUS_DIR))
+    chunks = [c for name, text in docs.items()
+              for c in rag.chunk_document(name, text, body.strategy)]
+    if not chunks:
+        raise HTTPException(status_code=422, detail="No text to ingest.")
+    ctx = CallContext(deadline=Deadline(REQUEST_DEADLINE_S))
+    vectors, tokens = embed_texts([c.embed_text for c in chunks], ctx)
+    get_store().replace(chunks, vectors, reset=body.reset)
+    return IngestResponse(
+        strategy=body.strategy, documents=sorted(docs), chunks=len(chunks),
+        embedding_model=EMBED_MODEL, embedding_tokens=tokens,
+        cost_usd=tokens / 1000 * EMBED_PRICE_PER_1K,
+        latency_ms=int((time.perf_counter() - started) * 1000), network_retries=ctx.retries)
+
+
+class SearchHit(BaseModel):
+    id: str
+    doc: str
+    doc_title: str
+    policy_id: str
+    category: str
+    effective: str
+    section: str
+    score: float
+    text: str
+
+
+class SearchResponse(BaseModel):
+    query: str
+    mode: str
+    results: list[SearchHit]
+    embedding_tokens: int
+    latency_ms: int
+
+
+@app.get("/search")
+def search(q: str = Query(min_length=1, max_length=MAX_QUESTION_CHARS),
+           k: int = Query(default=5, ge=1, le=MAX_SEARCH_K),
+           mode: Literal["vector", "keyword"] = "vector") -> SearchResponse:
+    """Retrieval only, no chat model: test that the right chunks come back first."""
+    started = time.perf_counter()
+    tokens = 0
+    if mode == "vector":
+        ctx = CallContext(deadline=Deadline(REQUEST_DEADLINE_S))
+        (query_vector,), tokens = embed_texts([q], ctx)
+        rows = get_store().vector_search(query_vector, k)
+    else:
+        rows = get_store().keyword_search(q, k)
+    return SearchResponse(
+        query=q, mode=mode, results=[SearchHit(**r) for r in rows], embedding_tokens=tokens,
+        latency_ms=int((time.perf_counter() - started) * 1000))
+
+
+@app.get("/stats")
+def stats() -> dict:
+    return {**get_store().stats(), "embedding_model": EMBED_MODEL}
 
 
 def compute_cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> float:

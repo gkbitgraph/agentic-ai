@@ -1,0 +1,16 @@
+{"id": "g01", "question": "How many PTO days does a full-time employee accrue in a year?", "docs": ["pto_policy"], "fact": "18 days", "kind": "single"}
+{"id": "g02", "question": "How much unused vacation can I carry into next year?", "docs": ["pto_policy"], "fact": "10 days", "kind": "paraphrase"}
+{"id": "g03", "question": "How long is paid parental leave for a secondary caregiver?", "docs": ["parental_leave"], "fact": "6 weeks", "kind": "single"}
+{"id": "g04", "question": "If the primary caregiver tops up parental leave with PTO, what is the longest total paid period?", "docs": ["parental_leave", "pto_policy"], "fact": "26 weeks", "kind": "cross_doc"}
+{"id": "g05", "question": "What's the nightly hotel limit when travelling to Seattle?", "docs": ["expense_reimbursement"], "fact": "$350/night", "kind": "single"}
+{"id": "g06", "question": "How much money do new remote workers get to set up a home office?", "docs": ["remote_work", "expense_reimbursement"], "fact": "$750", "kind": "cross_doc"}
+{"id": "g07", "question": "Is AES-256 required?", "docs": ["information_security"], "fact": "AES-256", "kind": "exact_term"}
+{"id": "g08", "question": "How soon do I have to report a phishing email?", "docs": ["information_security"], "fact": "1 hour", "kind": "paraphrase"}
+{"id": "g09", "question": "I've been here 4 years and my position is being eliminated. How much severance will I get?", "docs": ["termination_offboarding"], "fact": "12 weeks of base pay", "kind": "paraphrase"}
+{"id": "g10", "question": "When is unused PTO paid out after I leave the company?", "docs": ["termination_offboarding"], "fact": "issued on the employee's last day", "kind": "cross_doc"}
+{"id": "g11", "question": "How do RSUs vest?", "docs": ["compensation_equity"], "fact": "1-year cliff", "kind": "single"}
+{"id": "g12", "question": "What merit increase comes with a composite score of 4.0?", "docs": ["compensation_equity"], "fact": "4–7%", "kind": "table"}
+{"id": "g13", "question": "How long does a performance improvement plan last?", "docs": ["performance_review"], "fact": "60 days", "kind": "single"}
+{"id": "g14", "question": "Which policy is POL-109?", "docs": ["remote_work"], "fact": "", "kind": "policy_id"}
+{"id": "r01", "question": "What is the company 401(k) match?", "docs": [], "fact": null, "kind": "must_refuse"}
+{"id": "r02", "question": "Does Northwind pay a relocation bonus for new hires?", "docs": [], "fact": null, "kind": "must_refuse"}

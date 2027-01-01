@@ -1,3 +1,10 @@
+---
+id: POL-110
+title: Termination and Offboarding Policy
+category: career
+owner: People Ops
+effective: 2026-01-01
+---
 # Termination and Offboarding Policy
 
 ## Overview

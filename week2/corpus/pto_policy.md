@@ -1,3 +1,10 @@
+---
+id: POL-108
+title: PTO and Vacation Policy
+category: time_off
+owner: People Ops
+effective: 2026-01-01
+---
 # PTO and Vacation Policy
 
 ## Overview

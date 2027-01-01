@@ -1,3 +1,10 @@
+---
+id: POL-106
+title: Parental Leave Policy
+category: time_off
+owner: People Ops
+effective: 2026-01-01
+---
 # Parental Leave Policy
 
 ## Overview

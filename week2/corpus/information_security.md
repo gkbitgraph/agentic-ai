@@ -1,3 +1,10 @@
+---
+id: POL-105
+title: Information Security Policy
+category: security
+owner: Security
+effective: 2026-01-01
+---
 # Information Security Policy
 
 ## Overview
