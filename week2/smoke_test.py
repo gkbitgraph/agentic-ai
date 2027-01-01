@@ -206,8 +206,9 @@ TESTS: list[tuple[str, str, Contract, Live]] = [
         "main",
         lambda b: contract_check(
             b,
-            {"question", "model", "temperature", "force_bad", "include_trace"},
-            FINAL_RESPONSE_FIELDS | {"trace", "seed", "budget", "fallback", "network_retries"},
+            {"question", "model", "temperature", "force_bad", "include_trace", "rag", "top_k"},
+            FINAL_RESPONSE_FIELDS | {"trace", "seed", "budget", "fallback", "network_retries",
+                                     "rag", "retrieved", "embedding_tokens"},
             ANSWER_FIELDS,
             needs_health=True,
         ),

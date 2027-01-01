@@ -45,6 +45,11 @@ SEED = 42
 MAX_QUESTION_CHARS = 1000
 MAX_OUTPUT_TOKENS = 300
 
+# Retrieval settings shared by /ask and /search.
+DEFAULT_TOP_K = 5  # chunks given to the model
+MAX_TOP_K = 20
+RagMode = Literal["off", "naive"]
+
 # Network resilience. Each OpenAI call gets CALL_TIMEOUT_S; temporary failures (timeouts,
 # connection errors, 5xx, rate limits) are retried with exponential backoff and jitter;
 # the whole request, including retries and fallbacks, must finish within REQUEST_DEADLINE_S.
@@ -103,6 +108,13 @@ class AskRequest(BaseModel):
         description="Randomness of the answer: 0 = most consistent, higher = more varied.",
     )
     force_bad: bool = False
+    rag: RagMode = Field(
+        default="naive",
+        description="off = Week 1 behaviour (answer from training data); naive = retrieve the "
+        "top_k chunks and put them in the prompt with a minimal instruction.",
+    )
+    top_k: int = Field(default=DEFAULT_TOP_K, ge=1, le=MAX_TOP_K,
+                       description="How many retrieved chunks go into the prompt.")
     include_trace: bool = Field(
         default=False,
         description="Also return exactly what was sent to the model and what came back (for teaching/debugging).",
@@ -153,8 +165,20 @@ class TokenBudget(BaseModel):
     calls: int
 
 
+class RetrievedChunk(BaseModel):
+    id: str
+    policy_id: str
+    doc: str
+    section: str
+    score: float
+    text: str
+
+
 class AskResponse(BaseModel):
     answer: Answer
+    rag: str
+    retrieved: list[RetrievedChunk] = []  # the chunks the model was given, best first
+    embedding_tokens: int = 0
     tokens_used: int
     model: str  # the model that produced the returned answer
     temperature: float
@@ -325,7 +349,7 @@ EMBED_PRICE_PER_1K = 0.00002  # $0.02 per 1M tokens
 EMBED_BATCH = 100
 CORPUS_DIR = THIS_DIR / "corpus"
 MAX_INGEST_DOC_CHARS = 50_000
-MAX_SEARCH_K = 20
+MAX_SEARCH_K = MAX_TOP_K
 
 _store: rag.VectorStore | None = None
 
@@ -543,13 +567,10 @@ def record_call(
 
 
 def call_structured_model(
-    question: str, model: str, temperature: float, ctx: CallContext, attempt: int, step: str
+    messages: list[dict], model: str, temperature: float, ctx: CallContext, attempt: int,
+    step: str,
 ) -> Answer:
-    """Normal path: system prompt + question, structured output, capped and seeded."""
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": question},
-    ]
+    """Normal path: the given messages, structured output, capped and seeded."""
 
     def send(timeout: float):
         return get_client().with_options(timeout=timeout).chat.completions.parse(
@@ -608,6 +629,28 @@ def call_malformed_json_once(
     return record_call(ctx.trace, attempt, "forced_bad_json", model, temperature, messages, None, completion)
 
 
+# Naive RAG: the minimal prompt most tutorials start with. No rule about staying inside the
+# context, citing it, or refusing when it doesn't hold the answer. Its failures are the point.
+NAIVE_RAG_PROMPT = "Answer the user's question using the context below."
+
+
+def format_context(chunks: list[dict]) -> str:
+    """Each chunk labelled with its policy id and section, best match first."""
+    return "\n\n".join(
+        f"[{c['policy_id'] or c['doc']} §{c['section']}]\n{c['text']}" for c in chunks
+    )
+
+
+def build_messages(question: str, rag_mode: str, chunks: list[dict]) -> list[dict]:
+    if rag_mode == "off":
+        return [{"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": question}]
+    return [
+        {"role": "system", "content": NAIVE_RAG_PROMPT},
+        {"role": "user", "content": f"Context:\n{format_context(chunks)}\n\nQuestion: {question}"},
+    ]
+
+
 def fallback_model_for(model: str) -> str:
     """A different model to try once if the requested one fails twice."""
     return "gpt-4o" if model == "gpt-4o-mini" else "gpt-4o-mini"
@@ -636,6 +679,14 @@ def ask(body: AskRequest) -> AskResponse:
     trace = ctx.trace
     start = time.perf_counter()
 
+    # Retrieve first (skipped when rag is off), so every attempt sees the same context.
+    chunks: list[dict] = []
+    embedding_tokens = 0
+    if body.rag != "off":
+        (query_vector,), embedding_tokens = embed_texts([body.question], ctx)
+        chunks = get_store().vector_search(query_vector, body.top_k)
+    messages = build_messages(body.question, body.rag, chunks)
+
     # Two layers of resilience:
     # - Network: each call has a timeout, and temporary failures are retried with
     #   backoff inside call_with_backoff(), all within the request deadline.
@@ -656,7 +707,7 @@ def ask(body: AskRequest) -> AskResponse:
                 candidate = Answer.model_validate_json(raw)  # expected to fail: that's the demo
             else:
                 candidate = call_structured_model(
-                    body.question, step_model, body.temperature, ctx, number, step
+                    messages, step_model, body.temperature, ctx, number, step
                 )
         except (ValidationError, ValueError) as exc:
             attempts.append(
@@ -697,10 +748,13 @@ def ask(body: AskRequest) -> AskResponse:
     completion_tokens = sum(call.completion_tokens for call in trace)
     cost_usd = sum(
         compute_cost_usd(call.model, call.prompt_tokens, call.completion_tokens) for call in trace
-    )
+    ) + embedding_tokens / 1000 * EMBED_PRICE_PER_1K
 
     return AskResponse(
         answer=answer,
+        rag=body.rag,
+        retrieved=[RetrievedChunk(**{k: c[k] for k in RetrievedChunk.model_fields}) for c in chunks],
+        embedding_tokens=embedding_tokens,
         tokens_used=prompt_tokens + completion_tokens,
         model=answered_by,
         temperature=body.temperature,
