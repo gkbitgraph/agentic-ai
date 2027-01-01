@@ -1,0 +1,57 @@
+# Cheap checks on every push and pull request.
+#   smoke:     API contracts for ask-demo and week2, no OpenAI calls, no secrets
+#   retrieval: week2 golden-set retrieval test against the Neon store (reads only, never
+#              ingests); embeds 19 short questions, well under $0.001 per run
+name: checks
+
+on:
+  push:
+    paths: ["ask-demo/**", "week2/**", ".github/workflows/checks.yml"]
+  pull_request:
+    paths: ["ask-demo/**", "week2/**", ".github/workflows/checks.yml"]
+  workflow_dispatch:
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [ask-demo, week2]
+    defaults:
+      run:
+        working-directory: ${{ matrix.app }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: ${{ matrix.app }}/requirements.txt
+      - run: pip install -r requirements.txt
+      - run: python smoke_test.py
+
+  retrieval:
+    needs: smoke
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: week2
+    env:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: week2/requirements.txt
+      - run: pip install -r requirements.txt
+      - name: Retrieval test (fails if retrieval gets worse than the baseline)
+        run: |
+          if [ -z "$OPENAI_API_KEY" ] || [ -z "$DATABASE_URL" ]; then
+            echo "::warning::OPENAI_API_KEY or DATABASE_URL secret not set; skipping."
+            exit 0
+          fi
+          python retrieval_test.py --min-hit1 13 --min-hitk 15

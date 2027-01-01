@@ -47,6 +47,8 @@ def main() -> None:
     parser.add_argument("--url", help="API base URL; default runs in-process")
     parser.add_argument("--mode", default="vector", choices=["vector", "keyword"])
     parser.add_argument("-k", type=int, default=5)
+    parser.add_argument("--min-hit1", type=int, help="exit 1 if fewer questions hit at rank 1")
+    parser.add_argument("--min-hitk", type=int, help="exit 1 if fewer questions hit in the top k")
     args = parser.parse_args()
 
     if args.url:
@@ -81,6 +83,14 @@ def main() -> None:
     hitk = sum(1 for r in ranks.values() if r)
     mrr = sum(1 / r for r in ranks.values() if r) / n
     print(f"\nhit@1 {hit1}/{n}   hit@{args.k} {hitk}/{n}   MRR {mrr:.3f}")
+
+    failures = []
+    if args.min_hit1 is not None and hit1 < args.min_hit1:
+        failures.append(f"hit@1 {hit1} < {args.min_hit1}")
+    if args.min_hitk is not None and hitk < args.min_hitk:
+        failures.append(f"hit@{args.k} {hitk} < {args.min_hitk}")
+    if failures:
+        raise SystemExit("FAIL: " + "; ".join(failures))
 
 
 if __name__ == "__main__":

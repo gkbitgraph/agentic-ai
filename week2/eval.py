@@ -130,6 +130,11 @@ def main() -> None:
     parser.add_argument("--rag", default="naive", help="rag mode sent to /ask (off, naive, ...)")
     parser.add_argument("-k", "--top-k", type=int, default=5)
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--min-correct", type=int, help="exit 1 if fewer answers are correct")
+    parser.add_argument("--min-refused", type=int, help="exit 1 if fewer must-refuse questions "
+                        "are refused")
+    parser.add_argument("--max-false-refusals", type=int, help="exit 1 if more answerable "
+                        "questions are refused")
     args = parser.parse_args()
 
     if args.url:
@@ -188,6 +193,16 @@ def main() -> None:
     out = out_dir / f"{datetime.now():%Y%m%d-%H%M%S}_{args.rag}.json"
     out.write_text(json.dumps({"summary": summary, "rows": rows}, indent=2, ensure_ascii=False))
     print(f"\nSaved {out.relative_to(THIS_DIR)}")
+
+    failures = []
+    if args.min_correct is not None and summary["correct"] < args.min_correct:
+        failures.append(f"correct {summary['correct']} < {args.min_correct}")
+    if args.min_refused is not None and summary["refused_when_should"] < args.min_refused:
+        failures.append(f"refused {summary['refused_when_should']} < {args.min_refused}")
+    if args.max_false_refusals is not None and summary["false_refusals"] > args.max_false_refusals:
+        failures.append(f"false refusals {summary['false_refusals']} > {args.max_false_refusals}")
+    if failures:
+        raise SystemExit("FAIL: " + "; ".join(failures))
 
 
 if __name__ == "__main__":
